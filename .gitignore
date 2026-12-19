@@ -1,0 +1,16 @@
+# Build output
+build/
+*.app
+
+# macOS
+.DS_Store
+
+# Re-downloadable / regeneratable ML pipeline artifacts (see ml-pipeline/README.md).
+# DiscogsEffNet.mlmodelc (8.8 MB) is committed; MixFixer_ced_mini_44k.mlmodelc (~39 MB)
+# is fetched from Hugging Face via ./scripts/fetch-models.sh so no Git LFS is needed.
+Resources/MixFixer_ced_mini_44k.mlmodelc/
+ml-pipeline/discogs-effnet-bsdynamic-1.onnx
+ml-pipeline/DiscogsEffNet.mlpackage/
+ml-pipeline/venv/
+__pycache__/
+*.pyc

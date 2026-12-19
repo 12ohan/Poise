@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Replace $(AppIdentifierPrefix) with your Apple Developer Team ID when packaging
+	     a signed Mac App Store build. -->
+	<key>com.apple.application-identifier</key>
+	<string>$(AppIdentifierPrefix)com.12ohan.Poise</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>$(AppIdentifierPrefix)</string>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<!-- network.client: MusicBrainz + iTunes catalog lookups and album artwork.
+	     NOTE: network.server and keychain-access-groups are deliberately NOT here.
+	     They were only needed by the Spotify OAuth pre-fetch path (loopback HTTP
+	     listener + token storage), which is compiled out of the App Store build
+	     (`#if !APP_STORE`). Do not re-add them without re-adding that feature. -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+	<key>com.apple.security.automation.apple-events</key>
+	<true/>
+	<key>com.apple.security.temporary-exception.apple-events</key>
+	<array>
+		<string>com.apple.Music</string>
+		<string>com.google.Chrome</string>
+		<string>com.spotify.client</string>
+		<string>com.apple.Safari</string>
+	</array>
+</dict>
+</plist>

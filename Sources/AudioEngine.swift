@@ -1,0 +1,1672 @@
+import AppKit
+import AudioToolbox
+import AVFAudio
+import CoreAudio
+import Darwin
+import Foundation
+import Synchronization
+
+// MARK: - Real-time callback context (zero heap alloc, zero Swift ARC on RT threads)
+
+/// Trivially-typed C-compatible context shared with Core Audio RT callbacks.
+/// Allocated once in `AudioEngine` before `avEngine.start()` / `AudioDeviceStart()`
+/// and freed ONLY after `AudioDeviceStop`, `AudioDeviceDestroyIOProcID`, and
+/// `avEngine.stop()` have all completed.
+private struct RTCallbackContext {
+    let ringStorage: UnsafeMutablePointer<AudioRingBuffer.Storage>
+    let analysisStorage: UnsafeMutablePointer<AnalysisRingBuffer.Storage>
+    #if !APP_STORE
+    let stereoStorage: UnsafeMutablePointer<StereoAnalysisRingBuffer.Storage>
+    #endif
+    let scratch: UnsafeMutablePointer<Float>
+    let scratchCapacity: Int
+    let analysisMono: UnsafeMutablePointer<Float>
+    let analysisMonoCapacity: Int
+    let channelCount: Int
+    let tapBufferIndex: Int
+    let renderHeartbeat: UnsafeMutablePointer<Atomic<UInt64>>
+}
+
+/// Top-level `@convention(c)` render entry point invoked by Clang's POD Objective-C block
+/// inside `PoiseMakeRTSourceNode` on the Core Audio RT thread (zero Swift closure box,
+/// zero reabstraction thunk, zero Swift/ObjC ARC, compiler-verified Block ABI & PAC safety).
+private func poiseRTRenderCallback(
+    _ rawCtx: UnsafeMutableRawPointer,
+    _ frameCount: AVAudioFrameCount,
+    _ audioBufferList: UnsafeMutablePointer<AudioBufferList>
+) -> OSStatus {
+    let ctx = rawCtx.assumingMemoryBound(to: RTCallbackContext.self)
+    return renderFromRTContext(ctx, frameCount: frameCount, audioBufferList: audioBufferList)
+}
+
+/// Constructs an `AVAudioSourceNode` wired directly to `poiseRTRenderCallback` via a
+/// Clang-compiled plain-data Objective-C block (see `Sources/RTSourceNodeFactory.m`).
+private func makeRTSourceNode(
+    format: AVAudioFormat,
+    ctx: UnsafeMutablePointer<RTCallbackContext>
+) throws -> AVAudioSourceNode {
+    guard let node = PoiseMakeRTSourceNode(
+        format,
+        UnsafeMutableRawPointer(ctx),
+        poiseRTRenderCallback
+    ) else {
+        throw CoreAudioError.missingAudioUnit
+    }
+    return node
+}
+
+/// Top-level `@convention(c)` Core Audio IOProc for the private aggregate device.
+/// Reads STRICTLY the process tap input buffer (`inList[ctx.tapBufferIndex]`) — never any
+/// duplex sub-device microphone stream — and pushes audio into the playback SPSC ring and
+/// pre-EQ analysis rings with zero heap allocations and zero Swift ARC traffic.
+private func poiseIOProc(
+    _ inDevice: AudioObjectID,
+    _ inNow: UnsafePointer<AudioTimeStamp>,
+    _ inInputData: UnsafePointer<AudioBufferList>,
+    _ inInputTime: UnsafePointer<AudioTimeStamp>,
+    _ outOutputData: UnsafeMutablePointer<AudioBufferList>,
+    _ inOutputTime: UnsafePointer<AudioTimeStamp>,
+    _ inClientData: UnsafeMutableRawPointer?
+) -> OSStatus {
+    if let raw = inClientData {
+        let ctx = raw.assumingMemoryBound(to: RTCallbackContext.self)
+        let inList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
+        let tapIdx = ctx.pointee.tapBufferIndex
+        if tapIdx >= 0 && tapIdx < inList.count {
+            let tapBuf = inList[tapIdx]
+            if let p = tapBuf.mData {
+                let count = Int(tapBuf.mDataByteSize) / MemoryLayout<Float>.size
+                if count > 0 {
+                    let fp = p.assumingMemoryBound(to: Float.self)
+                    AudioRingBuffer.rtWrite(storage: ctx.pointee.ringStorage, src: fp, count: count)
+
+                    let ch = max(ctx.pointee.channelCount, 1)
+                    let totalFrames = count / ch
+                    if totalFrames > 0 {
+                        #if !APP_STORE
+                        StereoAnalysisRingBuffer.rtWriteInterleaved(
+                            storage: ctx.pointee.stereoStorage,
+                            interleaved: fp,
+                            frames: totalFrames,
+                            channels: ch
+                        )
+                        #endif
+
+                        let mono = ctx.pointee.analysisMono
+                        let monoCap = ctx.pointee.analysisMonoCapacity
+                        let inv = Float(1) / Float(ch)
+                        var frameOffset = 0
+                        while frameOffset < totalFrames {
+                            let chunkFrames = min(monoCap, totalFrames - frameOffset)
+                            let chunkSrc = fp.advanced(by: frameOffset * ch)
+                            if ch == 2 {
+                                for f in 0..<chunkFrames {
+                                    let base = f * 2
+                                    mono[f] = (chunkSrc[base] + chunkSrc[base + 1]) * 0.5
+                                }
+                            } else {
+                                for f in 0..<chunkFrames {
+                                    var sum: Float = 0
+                                    let base = f * ch
+                                    for c in 0..<ch { sum += chunkSrc[base + c] }
+                                    mono[f] = sum * inv
+                                }
+                            }
+                            AnalysisRingBuffer.rtWrite(
+                                storage: ctx.pointee.analysisStorage,
+                                src: mono,
+                                count: chunkFrames
+                            )
+                            frameOffset += chunkFrames
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Aggregate output stays silent; actual playback runs through AVAudioEngine.
+    let outList = UnsafeMutableAudioBufferListPointer(outOutputData)
+    for i in 0..<outList.count {
+        if let p = outList[i].mData {
+            memset(p, 0, Int(outList[i].mDataByteSize))
+        }
+    }
+    return noErr
+}
+
+/// Top-level render helper invoked from `AVAudioSourceNode`'s RT render block.
+/// Pulls interleaved tapped audio from `AudioRingBuffer` in fixed pre-allocated chunks
+/// with zero heap allocations and zero Swift ARC traffic.
+private func renderFromRTContext(
+    _ ctx: UnsafeMutablePointer<RTCallbackContext>,
+    frameCount: UInt32,
+    audioBufferList: UnsafeMutablePointer<AudioBufferList>
+) -> OSStatus {
+    _ = ctx.pointee.renderHeartbeat.pointee.wrappingAdd(1, ordering: .relaxed)
+    let totalFrames = Int(frameCount)
+    guard totalFrames > 0 else { return noErr }
+
+    let ch = max(ctx.pointee.channelCount, 1)
+    let bufferList = UnsafeMutableAudioBufferListPointer(audioBufferList)
+    let scratch = ctx.pointee.scratch
+    let maxChunkFrames = max(1, ctx.pointee.scratchCapacity / ch)
+
+    var frameOffset = 0
+    while frameOffset < totalFrames {
+        let chunkFrames = min(maxChunkFrames, totalFrames - frameOffset)
+        let interleavedCount = chunkFrames * ch
+        let read = AudioRingBuffer.rtRead(
+            storage: ctx.pointee.ringStorage,
+            dst: scratch,
+            count: interleavedCount
+        )
+        if read < interleavedCount {
+            memset(
+                scratch.advanced(by: read),
+                0,
+                (interleavedCount - read) * MemoryLayout<Float>.size
+            )
+        }
+
+        let outChCount = min(bufferList.count, ch)
+        for ci in 0..<outChCount {
+            guard let out = bufferList[ci].mData?.assumingMemoryBound(to: Float.self) else { continue }
+            let dst = out.advanced(by: frameOffset)
+            for f in 0..<chunkFrames {
+                dst[f] = scratch[f * ch + ci]
+            }
+        }
+        if bufferList.count > outChCount {
+            for ci in outChCount..<bufferList.count {
+                guard let out = bufferList[ci].mData?.assumingMemoryBound(to: Float.self) else { continue }
+                memset(
+                    out.advanced(by: frameOffset),
+                    0,
+                    chunkFrames * MemoryLayout<Float>.size
+                )
+            }
+        }
+        frameOffset += chunkFrames
+    }
+    return noErr
+}
+
+// MARK: - Nonisolated Resource Holder (safe deterministic teardown in both stopCore and deinit)
+
+private final class AudioResourceHolder: @unchecked Sendable {
+    var tapID = AudioObjectID(kAudioObjectUnknown)
+    var aggregateDeviceID = AudioObjectID(kAudioObjectUnknown)
+    var procID: AudioDeviceIOProcID?
+    var engine: AVAudioEngine?
+    var eq: AVAudioUnitEQ?
+    var limiter: AVAudioUnitEffect?
+    var postCeilingNode: AVAudioMixerNode?
+    var sourceNode: AVAudioSourceNode?
+    var rtContext: UnsafeMutablePointer<RTCallbackContext>?
+    var ringBuffer: AudioRingBuffer?
+    var analysisRing: AnalysisRingBuffer?
+    #if !APP_STORE
+    var stereoAnalysisRing: StereoAnalysisRingBuffer?
+    #endif
+
+    // Notification & CoreAudio listener registrations cleaned up on teardown / deinit
+    var configChangeObserver: NSObjectProtocol?
+    var sleepObserver: NSObjectProtocol?
+    var wakeObserver: NSObjectProtocol?
+    var defaultDeviceListener: AudioObjectPropertyListenerBlock?
+    var observedHardwareDevice = AudioObjectID(kAudioObjectUnknown)
+    var hardwareDeviceListener: AudioObjectPropertyListenerBlock?
+    var observedHardwareAddresses: [AudioObjectPropertyAddress] = []
+    var volumeObservedDevice = AudioObjectID(kAudioObjectUnknown)
+    var volumeListener: AudioObjectPropertyListenerBlock?
+    var observedVolumeAddresses: [AudioObjectPropertyAddress] = []
+
+    /// Idempotent teardown of active audio processing resources.
+    /// Ordering is strict:
+    ///   1. Stop & destroy aggregate IOProc (guarantees `poiseIOProc` has exited).
+    ///   2. Stop `AVAudioEngine` (guarantees `renderFromRTContext` has exited).
+    ///   3. Free `rtContext` scratch memory and release ring buffers (never on RT threads).
+    ///   4. Destroy private aggregate device.
+    ///   5. Destroy global process tap LAST and UNCONDITIONALLY.
+    func teardownAudio() {
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configChangeObserver = nil
+        }
+
+        if let pid = procID {
+            let agg = aggregateDeviceID
+            if agg != kAudioObjectUnknown {
+                _ = AudioDeviceStop(agg, pid)
+                _ = AudioDeviceDestroyIOProcID(agg, pid)
+            }
+            procID = nil
+        }
+
+        if let eng = engine {
+            eng.stop()
+            eng.reset()
+        }
+        engine = nil
+        eq = nil
+        limiter = nil
+        postCeilingNode = nil
+        sourceNode = nil
+
+        if let ctx = rtContext {
+            let scratchPtr = ctx.pointee.scratch
+            let scratchCap = ctx.pointee.scratchCapacity
+            let monoPtr = ctx.pointee.analysisMono
+            let monoCap = ctx.pointee.analysisMonoCapacity
+            let hbPtr = ctx.pointee.renderHeartbeat
+
+            ctx.deinitialize(count: 1)
+            ctx.deallocate()
+            hbPtr.deinitialize(count: 1)
+            hbPtr.deallocate()
+            scratchPtr.deinitialize(count: scratchCap)
+            scratchPtr.deallocate()
+            monoPtr.deinitialize(count: monoCap)
+            monoPtr.deallocate()
+            rtContext = nil
+        }
+
+        ringBuffer = nil
+        analysisRing = nil
+        #if !APP_STORE
+        stereoAnalysisRing = nil
+        #endif
+
+        if aggregateDeviceID != kAudioObjectUnknown {
+            let status = AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
+            if status != noErr {
+                NSLog("Poise: AudioHardwareDestroyAggregateDevice failed (OSStatus %d)", status)
+            }
+            aggregateDeviceID = AudioObjectID(kAudioObjectUnknown)
+        }
+
+        if tapID != kAudioObjectUnknown {
+            let status = AudioHardwareDestroyProcessTap(tapID)
+            if status != noErr {
+                NSLog("Poise: AudioHardwareDestroyProcessTap failed (OSStatus %d)", status)
+            }
+            tapID = AudioObjectID(kAudioObjectUnknown)
+        }
+    }
+
+    func removeHardwareListeners() {
+        if let block = hardwareDeviceListener, observedHardwareDevice != kAudioObjectUnknown {
+            for var addr in observedHardwareAddresses {
+                _ = AudioObjectRemovePropertyListenerBlock(observedHardwareDevice, &addr, DispatchQueue.main, block)
+            }
+        }
+        observedHardwareAddresses.removeAll()
+        observedHardwareDevice = AudioObjectID(kAudioObjectUnknown)
+    }
+
+    func removeVolumeListeners() {
+        if let block = volumeListener, volumeObservedDevice != kAudioObjectUnknown {
+            for var addr in observedVolumeAddresses {
+                _ = AudioObjectRemovePropertyListenerBlock(volumeObservedDevice, &addr, DispatchQueue.main, block)
+            }
+        }
+        observedVolumeAddresses.removeAll()
+        volumeObservedDevice = AudioObjectID(kAudioObjectUnknown)
+    }
+
+    func teardownAll() {
+        teardownAudio()
+        if let obs = sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            sleepObserver = nil
+        }
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            wakeObserver = nil
+        }
+        if let block = defaultDeviceListener {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main, block
+            )
+            defaultDeviceListener = nil
+        }
+        removeHardwareListeners()
+        removeVolumeListeners()
+    }
+}
+
+// MARK: - AudioEngine
+
+@available(macOS 14.2, *)
+@MainActor
+final class AudioEngine {
+    #if !APP_STORE
+    static let maxBands = 24
+    #else
+    static let maxBands = 16
+    #endif
+
+    // Permanent fixed-slot layout (zero slot permutation, zero band.bypass clicks):
+    //   0..9   Hardware baseline (10 XM5 or 6 desktop + 4 idle)
+    //   10..13 Genre delta (0..3) or .voice (4)
+    //   14..21 Mix-Fixer fixed 8 mastering bands (!APP_STORE only)
+    //   22..23 (or 14..15 in APP_STORE) LoudnessCompensation fixed 2 shelves (200 Hz LS, 8000 Hz HS)
+    private static let baselineSlotStart = 0
+    private static let baselineSlotCount = 10
+    private static let genreSlotStart = 10
+    private static let genreSlotCount = 4
+    #if !APP_STORE
+    private static let mixFixerSlotStart = 14
+    private static let mixFixerSlotCount = 8
+    private static let loudnessLowSlot = 22
+    private static let loudnessHighSlot = 23
+    #else
+    private static let loudnessLowSlot = 14
+    private static let loudnessHighSlot = 15
+    #endif
+
+    private static let maxRTFrames = 8192
+    private static let postLimiterCeilingLinear: Float = Float(pow(10.0, -1.0 / 20.0))
+
+    #if !APP_STORE
+    /// Fixed 8 Mix-Fixer band geometries (frequencies, types, exact constant-Q bandwidths).
+    private static let mixFixerSlotSpecs: [(freq: Float, type: EQBand.FilterType, bw: Float)] = [
+        (50.0,    .lowShelf,   1.899969),
+        (125.0,   .parametric, 1.169925),
+        (280.0,   .parametric, 1.009759),
+        (650.0,   .parametric, 1.009759),
+        (1500.0,  .parametric, 1.009759),
+        (3200.0,  .parametric, 0.944821),
+        (6500.0,  .parametric, 0.887618),
+        (11000.0, .highShelf,  1.899969),
+    ]
+
+    /// Static worst-case Mix-Fixer +3.5 dB band stack used to hold a constant headroom budget
+    /// while Mix-Fixer is active so 1 Hz Mix-Fixer updates cause 0.000 dB globalGain pumping.
+    private static let worstCaseMixFixerBands: [EQBand] = mixFixerSlotSpecs.map { spec in
+        EQBand(frequency: spec.freq, gain: 3.5, bandwidth: spec.bw, filterType: spec.type)
+    }
+    #endif
+
+    private(set) var isRunning = false
+    private(set) var outputDeviceName: String = "—"
+    private(set) var lastError: String?
+
+    /// User intention. Persists across device changes and tracks whether EQ
+    /// SHOULD be running when a compatible output device is connected.
+    private(set) var userWantsEQ = false
+
+    /// Human-readable explanation when `userWantsEQ == true` but `isRunning == false`.
+    /// Nil means "running as expected" or "user has it off."
+    private(set) var bypassReason: String? = nil
+
+    private let resources = AudioResourceHolder()
+    private var sampleRate: Double = 48000
+
+    /// Generation-tokenized async startup & hardware-reconfiguration coalescing.
+    private var startGeneration: UInt64 = 0
+    private var startTask: Task<Void, Never>?
+    private var reconfigGeneration: UInt64 = 0
+    private var reconfigTask: Task<Void, Never>?
+    private var resumeAfterWake = false
+    private var isRestarting = false
+
+    /// Lightweight watchdog detecting silent AVAudioEngine stops or hung render callbacks.
+    private var watchdogTimer: Timer?
+    private var lastObservedHeartbeat: UInt64 = 0
+    private var stalledWatchdogTicks: Int = 0
+
+    /// The current output's system volume in dB, as the DRIVER reports it.
+    private(set) var outputVolumeDB: Double? {
+        didSet {
+            if outputVolumeDB != oldValue {
+                invalidateResolvedCache()
+            }
+        }
+    }
+
+    /// Main element first; some devices expose volume on channel 1 only.
+    private nonisolated static let volumeAddresses: [AudioObjectPropertyAddress] = [
+        .init(mSelector: kAudioDevicePropertyVolumeScalar, mScope: kAudioObjectPropertyScopeOutput,
+              mElement: kAudioObjectPropertyElementMain),
+        .init(mSelector: kAudioDevicePropertyVolumeScalar, mScope: kAudioObjectPropertyScopeOutput,
+              mElement: 1),
+    ]
+
+    /// Equal-loudness compensation (see `LoudnessCompensation`). On by default.
+    var loudnessCompensationEnabled = true {
+        didSet {
+            if loudnessCompensationEnabled != oldValue {
+                invalidateResolvedCache()
+                applyPreset()
+                onStateChange?()
+            }
+        }
+    }
+
+    /// User XM5 earpad/glasses fit & seal low-shelf trim (-3.0 ... +4.0 dB), applied directly
+    /// to baseline slot 0 (`ls(105, -3.2 + xm5SealTrimDB)`) when `activeProfile == .chuII`.
+    private var _xm5SealTrimDB: Float = 0.0
+    var xm5SealTrimDB: Float {
+        get { _xm5SealTrimDB }
+        set {
+            let clamped = min(4.0, max(-3.0, newValue))
+            guard abs(clamped - _xm5SealTrimDB) > 1e-5 else { return }
+            _xm5SealTrimDB = clamped
+            invalidateResolvedCache()
+            applyPreset()
+            onStateChange?()
+        }
+    }
+
+    /// Per-track integrated loudness offset relative to -14.0 LUFS, clamped to `-10.0 ... +4.0 dB`.
+    /// Updated once per stabilized track; feeds `LoudnessCompensation` without dynamic pumping.
+    private var _trackLUFSOffsetDB: Double = 0.0
+    var trackLUFSOffsetDB: Double {
+        get { _trackLUFSOffsetDB }
+        set {
+            let clamped = min(LoudnessCompensation.maxTrackLUFSOffsetDB,
+                              max(LoudnessCompensation.minTrackLUFSOffsetDB, newValue))
+            guard abs(clamped - _trackLUFSOffsetDB) > 1e-5 else { return }
+            _trackLUFSOffsetDB = clamped
+            invalidateResolvedCache()
+            applyPreset()
+            onStateChange?()
+        }
+    }
+
+    #if !APP_STORE
+    /// Set by `MixFixerEngine` while Mix-Fixer is active and unpaused on music.
+    /// Holds the static worst-case (+3.5 dB) Mix-Fixer headroom budget so 1 Hz updates cause
+    /// 0.000 dB `globalGain` pumping.
+    var mixFixerActive: Bool = false {
+        didSet {
+            guard mixFixerActive != oldValue else { return }
+            invalidateResolvedCache()
+            applyPreset()
+            onStateChange?()
+        }
+    }
+    #endif
+
+    var onStateChange: (() -> Void)?
+
+    /// Sample rate of the active device/tap and analysis rings.
+    private(set) var analysisSampleRate: Double = 48000 {
+        didSet {
+            if abs(analysisSampleRate - oldValue) > 0.5 {
+                invalidateResolvedCache()
+            }
+        }
+    }
+
+    /// Public read-only getter for the active hardware sample rate.
+    var currentSampleRate: Double { analysisSampleRate }
+
+    /// Sendable ring handle so off-MainActor consumers can snapshot mono audio without blocking UI.
+    var analysisRingHandle: (ring: AnalysisRingBuffer, sampleRate: Double)? {
+        guard isRunning, let ring = resources.analysisRing else { return nil }
+        return (ring, analysisSampleRate)
+    }
+
+    /// Snapshot the most recent `seconds` of mono pre-EQ audio for genre / spectrum analysis.
+    func snapshotAnalysisAudio(seconds: Double) -> (samples: [Float], rate: Double)? {
+        guard isRunning, let ring = resources.analysisRing else { return nil }
+        let n = Int(analysisSampleRate * seconds)
+        guard let samples = ring.snapshotLast(n) else { return nil }
+        return (samples, analysisSampleRate)
+    }
+
+    #if !APP_STORE
+    /// Sendable ring handle so Mix-Fixer can snapshot stereo audio directly on its worker queue.
+    var stereoAnalysisRingHandle: (ring: StereoAnalysisRingBuffer, sampleRate: Double)? {
+        guard isRunning, let ring = resources.stereoAnalysisRing else { return nil }
+        return (ring, analysisSampleRate)
+    }
+
+    /// Snapshot the most recent `seconds` of stereo pre-EQ audio for Mix-Fixer analysis.
+    func snapshotStereoAnalysisAudio(seconds: Double) -> (left: [Float], right: [Float], rate: Double)? {
+        guard isRunning, let ring = resources.stereoAnalysisRing else { return nil }
+        let n = Int(analysisSampleRate * seconds)
+        guard let (l, r) = ring.snapshotLast(frames: n) else { return nil }
+        return (l, r, analysisSampleRate)
+    }
+    #endif
+
+    #if !APP_STORE
+    /// Live 8-band neural Mix-Fixer delta folded in alongside the device baseline & preset.
+    var mixFixerBands: [EQBand] = [] {
+        didSet {
+            if mixFixerBands != oldValue {
+                invalidateResolvedCache()
+                applyPreset()
+                if !suppressMixFixerNotify {
+                    onStateChange?()
+                }
+            }
+        }
+    }
+
+    /// Updates Mix-Fixer bands with optional UI notification (pass `notify: false` from inside
+    /// `StatusBarController.syncVM()` to avoid re-entrant notification loops).
+    func setMixFixerBands(_ bands: [EQBand], notify: Bool) {
+        guard mixFixerBands != bands else { return }
+        if notify {
+            mixFixerBands = bands
+        } else {
+            _setMixFixerBandsQuietly(bands)
+        }
+    }
+
+    private var suppressMixFixerNotify = false
+    private func _setMixFixerBandsQuietly(_ bands: [EQBand]) {
+        suppressMixFixerNotify = true
+        defer { suppressMixFixerNotify = false }
+        mixFixerBands = bands
+    }
+    #endif
+
+    /// True when the active preset represents music (carries the transducer baseline).
+    /// Standalone presets (`.flat`, `.voice`) are non-music and receive neither Mix-Fixer
+    /// nor ISO 226 LoudnessCompensation.
+    var isMusicPresetActive: Bool { activePreset.usesDeviceBaseline }
+
+    var activePreset: EQPreset = .flat {
+        didSet {
+            guard activePreset != oldValue else { return }
+            invalidateResolvedCache()
+            applyPreset()
+        }
+    }
+
+    var bypassed: Bool = false {
+        didSet {
+            guard bypassed != oldValue else { return }
+            applyPreset()
+        }
+    }
+
+    init() {
+        refreshDeviceName()
+        installDeviceChangeListener()
+        installSleepWakeObservers()
+    }
+
+    deinit {
+        resources.teardownAll()
+    }
+
+    private func refreshDeviceName() {
+        if let id = try? getDefaultOutputDeviceID(),
+           let name = try? getDeviceName(id) {
+            outputDeviceName = name
+        }
+    }
+
+    // MARK: User-facing on/off & shutdown
+
+    /// Single user-facing toggle. Stores intention and reconciles against the current output.
+    func setEnabled(_ on: Bool) {
+        userWantsEQ = on
+        reconcile()
+    }
+
+    /// Public unconditional teardown for app termination (`AppDelegate.applicationWillTerminate`
+    /// and `StatusBarController` quit). Guarantees no orphaned tap can outlive shutdown.
+    func stop() {
+        resumeAfterWake = false
+        stopCore()
+    }
+
+    /// Re-evaluates whether the engine should be running given (a) the user's intent
+    /// and (b) the current output device.
+    private func reconcile() {
+        if userWantsEQ && shouldProcessForCurrentDevice() {
+            bypassReason = nil
+            if !isRunning && startTask == nil {
+                beginStart()
+            }
+        } else {
+            // Unconditional teardown — NEVER guard with `if isRunning` (muted-tap invariant).
+            stopCore()
+        }
+        onStateChange?()
+    }
+
+    private func shouldProcessForCurrentDevice() -> Bool {
+        guard let id = try? getDefaultOutputDeviceID() else { return false }
+
+        // Built-in 3.5 mm jack → always on, with the headphone baseline profile.
+        if outputIsBuiltinHeadphoneJack(id) {
+            activeProfile = .chuII
+            return true
+        }
+
+        // Built-in speakers stay off: Apple's own DSP already tunes them.
+        if outputIsBuiltinSpeaker(id) {
+            bypassReason = L.t("\(outputDeviceName) — EQ off (Apple's own speaker DSP is left alone)",
+                               "\(outputDeviceName) — EQ kapalı (Apple'ın hoparlör DSP'sine dokunulmuyor)")
+            return false
+        }
+
+        // Any other output is opt-in per device UID with the desktop-speaker profile.
+        if let uid = try? getDeviceUID(id), DeviceEQPolicy.isAllowed(uid: uid) {
+            activeProfile = .desktopSpeakers
+            return true
+        }
+
+        bypassReason = L.t("\(outputDeviceName) — EQ off (enable it for this output in settings)",
+                           "\(outputDeviceName) — EQ kapalı (ayarlardan bu çıkış için aç)")
+        return false
+    }
+
+    // MARK: Per-device profile & memoized resolve()
+
+    private(set) var activeProfile: OutputProfile = .chuII {
+        didSet {
+            if activeProfile != oldValue {
+                invalidateResolvedCache()
+                applyPreset()
+            }
+        }
+    }
+
+    private struct ResolvedState {
+        let preset: EQPreset
+        let loudness: LoudnessCompensation.Result?
+        let baselineBands: [EQBand]
+        let genreBands: [EQBand]
+        #if !APP_STORE
+        let mixFixerGains: [Float]
+        #endif
+        let loudnessLowGain: Float
+        let loudnessHighGain: Float
+        let globalGainDB: Float
+        let isEffectivelyFlat: Bool
+    }
+
+    private var cachedResolved: ResolvedState?
+
+    private func invalidateResolvedCache() {
+        cachedResolved = nil
+    }
+
+    private func resolvedState() -> ResolvedState {
+        if let cached = cachedResolved { return cached }
+        let fresh = computeResolved()
+        cachedResolved = fresh
+        return fresh
+    }
+
+    /// The active preset with baseline, Mix-Fixer, loudness, and static headroom folded in —
+    /// what reaches the EQ node and what the UI should draw as the response curve.
+    var resolvedPreset: EQPreset { resolvedState().preset }
+
+    /// What loudness compensation is doing right now; nil when not applied.
+    var loudnessState: LoudnessCompensation.Result? { resolvedState().loudness }
+
+    /// Whether compensation can apply on this output at all.
+    var loudnessAvailable: Bool { activeProfile == .chuII && outputVolumeDB != nil }
+
+    private func computeResolved() -> ResolvedState {
+        let sr = analysisSampleRate > 0 ? analysisSampleRate : 48000
+
+        // 1. Hardware baseline (slots 0..9) — music presets only; XM5 seal trim on slot 0.
+        let baselineBands: [EQBand]
+        if isMusicPresetActive {
+            switch activeProfile {
+            case .chuII:
+                var b = chuIIBaseline
+                if !b.isEmpty {
+                    b[0].gain = -3.2 + _xm5SealTrimDB
+                }
+                baselineBands = b
+            case .desktopSpeakers:
+                baselineBands = desktopSpeakerBaseline
+            }
+        } else {
+            baselineBands = []
+        }
+
+        // 2. Genre delta or standalone preset bands (slots 10..13).
+        let genreBands = Array(activePreset.bands.prefix(Self.genreSlotCount))
+
+        #if !APP_STORE
+        // 3. Mix-Fixer gains (slots 14..21) — music presets only.
+        var mfGains = [Float](repeating: 0, count: Self.mixFixerSlotCount)
+        let activeMixFixerBands: [EQBand]
+        if isMusicPresetActive, !mixFixerBands.isEmpty {
+            let n = min(Self.mixFixerSlotCount, mixFixerBands.count)
+            for i in 0..<n {
+                mfGains[i] = mixFixerBands[i].gain
+            }
+            activeMixFixerBands = Array(mixFixerBands.prefix(Self.mixFixerSlotCount))
+        } else {
+            activeMixFixerBands = []
+        }
+
+        // Static headroom flag: when Mix-Fixer is active or holding non-zero bands, reserve
+        // constant worst-case +3.5 dB across all 8 Mix-Fixer slots so 1 Hz updates produce
+        // 0.000 dB `globalGain` or LoudnessCompensation pumping (fixes DSP-3).
+        let hasNonZeroMixFixer = activeMixFixerBands.contains(where: { abs($0.gain) > 1e-4 })
+        let holdMixFixerHeadroom = isMusicPresetActive && (mixFixerActive || hasNonZeroMixFixer)
+        let extraHeadroomBands: [EQBand] = holdMixFixerHeadroom ? Self.worstCaseMixFixerBands : []
+        #else
+        let extraHeadroomBands: [EQBand] = []
+        #endif
+
+        // 4. Static preset WITHOUT dynamic Mix-Fixer bands — feeds LoudnessCompensation with the
+        //    constant `extraHeadroomBands` reserve so SPL estimation matches live `globalGain`
+        //    exactly while 1 Hz Mix-Fixer updates NEVER perturb ISO 226 shelves (fixes DSP-3).
+        var staticPreset = activePreset
+        staticPreset.bands = baselineBands + genreBands
+        staticPreset.usesDeviceBaseline = false
+        staticPreset.globalGainOverrideDB = nil
+
+        // 5. Decoupled LoudnessCompensation (slots 22..23), strictly gated on music presets
+        //    so `.voice` and `.flat` NEVER receive bass/treble loudness boosts (fixes E2E-2).
+        let loudResult: LoudnessCompensation.Result?
+        let loudnessLow: Float
+        let loudnessHigh: Float
+        let activeLoudnessBands: [EQBand]
+        if loudnessCompensationEnabled, loudnessAvailable, isMusicPresetActive, let volume = outputVolumeDB {
+            let res = LoudnessCompensation.apply(
+                to: staticPreset,
+                volumeDB: volume,
+                sampleRate: sr,
+                trackLUFSOffsetDB: _trackLUFSOffsetDB,
+                extraHeadroomBands: extraHeadroomBands
+            )
+            loudResult = res
+            loudnessLow = Float(res.lowGainDB)
+            loudnessHigh = Float(res.highGainDB)
+            if res.lowGainDB > 0.01 || res.highGainDB > 0.01 {
+                activeLoudnessBands = LoudnessCompensation.bands(lowGainDB: res.lowGainDB, highGainDB: res.highGainDB)
+            } else {
+                activeLoudnessBands = []
+            }
+        } else {
+            loudResult = nil
+            loudnessLow = 0
+            loudnessHigh = 0
+            activeLoudnessBands = []
+        }
+
+        #if !APP_STORE
+        // 6. Static headroom calculation matching `LoudnessCompensation`'s `extraHeadroomBands` 1:1.
+        let headroomBands = baselineBands + genreBands + activeLoudnessBands + extraHeadroomBands
+        let globalGain = EQPreset.preampOffsetDB(forBands: headroomBands, sampleRate: sr) + activePreset.makeupGainDB
+
+        // 7. Combined resolved preset for UI display (exact bands + exact active globalGain).
+        var combined = activePreset
+        combined.bands = baselineBands + genreBands + activeMixFixerBands + activeLoudnessBands
+        combined.usesDeviceBaseline = false
+        combined.globalGainOverrideDB = globalGain
+
+        var syncedLoudness = loudResult
+        syncedLoudness?.preset = combined
+
+        let isEffectivelyFlat = combined.isFlat && !holdMixFixerHeadroom
+
+        return ResolvedState(
+            preset: combined,
+            loudness: syncedLoudness,
+            baselineBands: baselineBands,
+            genreBands: genreBands,
+            mixFixerGains: mfGains,
+            loudnessLowGain: loudnessLow,
+            loudnessHighGain: loudnessHigh,
+            globalGainDB: globalGain,
+            isEffectivelyFlat: isEffectivelyFlat
+        )
+        #else
+        let headroomBands = baselineBands + genreBands + activeLoudnessBands
+        let globalGain = EQPreset.preampOffsetDB(forBands: headroomBands, sampleRate: sr) + activePreset.makeupGainDB
+
+        var combined = activePreset
+        combined.bands = baselineBands + genreBands + activeLoudnessBands
+        combined.usesDeviceBaseline = false
+        combined.globalGainOverrideDB = globalGain
+
+        var syncedLoudness = loudResult
+        syncedLoudness?.preset = combined
+
+        let isEffectivelyFlat = combined.isFlat
+
+        return ResolvedState(
+            preset: combined,
+            loudness: syncedLoudness,
+            baselineBands: baselineBands,
+            genreBands: genreBands,
+            loudnessLowGain: loudnessLow,
+            loudnessHighGain: loudnessHigh,
+            globalGainDB: globalGain,
+            isEffectivelyFlat: isEffectivelyFlat
+        )
+        #endif
+    }
+
+    var currentOutputSupportsOptIn: Bool {
+        guard let id = try? getDefaultOutputDeviceID() else { return false }
+        return !outputIsBuiltinHeadphoneJack(id) && !outputIsBuiltinSpeaker(id)
+    }
+
+    var currentOutputAllowed: Bool {
+        guard let id = try? getDefaultOutputDeviceID(),
+              let uid = try? getDeviceUID(id) else { return false }
+        return DeviceEQPolicy.isAllowed(uid: uid)
+    }
+
+    func setCurrentOutputAllowed(_ allowed: Bool) {
+        guard let id = try? getDefaultOutputDeviceID(),
+              let uid = try? getDeviceUID(id) else { return }
+        DeviceEQPolicy.setAllowed(allowed, uid: uid)
+        // Unconditional teardown — NEVER guard with `if isRunning` (muted-tap invariant).
+        stopCore()
+        reconcile()
+    }
+
+    // MARK: Async startup (zero MainActor blocking)
+
+    private func beginStart() {
+        startTask?.cancel()
+        startGeneration &+= 1
+        let gen = startGeneration
+        lastError = nil
+
+        startTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runStartCore(generation: gen)
+            if self.startGeneration == gen {
+                self.startTask = nil
+            }
+        }
+    }
+
+    private func runStartCore(generation gen: UInt64) async {
+        guard !Task.isCancelled, gen == startGeneration, !isRunning else { return }
+        guard userWantsEQ, shouldProcessForCurrentDevice() else { return }
+
+        // Exception safety: any failure or cancellation partway through tears down every
+        // CoreAudio object created so far so no orphaned tap can ever persist.
+        var started = false
+        defer {
+            if !started {
+                teardownAudioResources()
+            }
+        }
+
+        do {
+            // Ensure clean slate before creating a new tap/aggregate.
+            teardownAudioResources()
+
+            let outputDeviceID = try getDefaultOutputDeviceID()
+            let outputUID = try getDeviceUID(outputDeviceID)
+            outputDeviceName = try getDeviceName(outputDeviceID)
+
+            // 1. Resolve our own process AudioObjectID — NEVER fall back to `excludes = []`
+            //    (which would either silence our own AVAudioEngine or cause feedback).
+            let myProcID = getOwnProcessAudioObjectID()
+            guard myProcID != kAudioObjectUnknown else {
+                throw CoreAudioError.invalidProcessID
+            }
+
+            let tapDesc = CATapDescription(stereoGlobalTapButExcludeProcesses: [myProcID])
+            let tapUUID = UUID()
+            tapDesc.uuid = tapUUID
+            // `.mutedWhenTapped` guarantees the Mac is NEVER muted unless our IOProc is actively running.
+            tapDesc.muteBehavior = .mutedWhenTapped
+            tapDesc.name = "Poise"
+
+            var newTapID = AudioObjectID(kAudioObjectUnknown)
+            try caCheck(
+                AudioHardwareCreateProcessTap(tapDesc, &newTapID),
+                "Process tap oluşturulamadı"
+            )
+            resources.tapID = newTapID
+
+            // 2. Read tap stream format (channels, sample rate).
+            var fmtAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioTapPropertyFormat,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var tapFormat = AudioStreamBasicDescription()
+            var fmtSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            try caCheck(
+                AudioObjectGetPropertyData(newTapID, &fmtAddr, 0, nil, &fmtSize, &tapFormat),
+                "Tap formatı okunamadı"
+            )
+
+            // 3. Read output device native sample rate.
+            let deviceRate = getDeviceNominalSampleRate(outputDeviceID) ?? 0
+            let usedRate = deviceRate > 0 ? deviceRate : (tapFormat.mSampleRate > 0 ? tapFormat.mSampleRate : 48000)
+            let channels = max(Int(tapFormat.mChannelsPerFrame), 1)
+
+            // 4. Create private aggregate device without duplex microphone contamination (RT-2).
+            let subInBufs = deviceInputBufferCount(outputDeviceID)
+            let (newAggID, initialTapBufferIndex) = try createAggregateDevice(
+                outputUID: outputUID,
+                tapUUID: tapUUID,
+                subDeviceInputBufferCount: subInBufs,
+                targetSampleRate: usedRate
+            )
+            resources.aggregateDeviceID = newAggID
+
+            // 5. Wait asynchronously (off MainActor) for aggregate device to become alive (<= 3.0 s).
+            if !isAudioDeviceAlive(newAggID) {
+                var becameAlive = false
+                for _ in 0..<60 {
+                    try Task.checkCancellation()
+                    guard gen == startGeneration else { throw CancellationError() }
+                    try await Task.sleep(nanoseconds: 50_000_000)
+                    if isAudioDeviceAlive(newAggID) {
+                        becameAlive = true
+                        break
+                    }
+                }
+                guard becameAlive else {
+                    throw CoreAudioError.deviceNotAlive
+                }
+            }
+
+            try Task.checkCancellation()
+            guard gen == startGeneration, userWantsEQ, shouldProcessForCurrentDevice() else {
+                throw CancellationError()
+            }
+
+            // Re-verify tap stream buffer index now that aggregate device is alive.
+            let liveAggInBufs = deviceInputBufferCount(newAggID)
+            let tapBufferIndex: Int
+            if liveAggInBufs > 0 {
+                tapBufferIndex = min(max(0, initialTapBufferIndex), liveAggInBufs - 1)
+            } else {
+                tapBufferIndex = 0
+            }
+
+            self.sampleRate = usedRate
+            self.analysisSampleRate = usedRate
+
+            // 6. Allocate lock-free rings and fixed-capacity RT callback context ONCE (zero RT alloc).
+            let ring = AudioRingBuffer(
+                capacityFrames: Int(usedRate * 0.5),
+                channels: channels
+            )
+            let analysis = AnalysisRingBuffer(capacity: Int(usedRate * 6.0))
+            resources.ringBuffer = ring
+            resources.analysisRing = analysis
+            #if !APP_STORE
+            let stereo = StereoAnalysisRingBuffer(capacityFrames: Int(usedRate * 5.0))
+            resources.stereoAnalysisRing = stereo
+            #endif
+
+            let scratchCap = Self.maxRTFrames * channels
+            let scratchPtr = UnsafeMutablePointer<Float>.allocate(capacity: scratchCap)
+            scratchPtr.initialize(repeating: 0, count: scratchCap)
+
+            let monoCap = Self.maxRTFrames
+            let monoPtr = UnsafeMutablePointer<Float>.allocate(capacity: monoCap)
+            monoPtr.initialize(repeating: 0, count: monoCap)
+
+            let heartbeatPtr = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
+            heartbeatPtr.initialize(to: Atomic<UInt64>(0))
+
+            let ctxPtr = UnsafeMutablePointer<RTCallbackContext>.allocate(capacity: 1)
+            #if !APP_STORE
+            ctxPtr.initialize(to: RTCallbackContext(
+                ringStorage: ring.rawStorage,
+                analysisStorage: analysis.rawStorage,
+                stereoStorage: stereo.rawStorage,
+                scratch: scratchPtr,
+                scratchCapacity: scratchCap,
+                analysisMono: monoPtr,
+                analysisMonoCapacity: monoCap,
+                channelCount: channels,
+                tapBufferIndex: tapBufferIndex,
+                renderHeartbeat: heartbeatPtr
+            ))
+            #else
+            ctxPtr.initialize(to: RTCallbackContext(
+                ringStorage: ring.rawStorage,
+                analysisStorage: analysis.rawStorage,
+                scratch: scratchPtr,
+                scratchCapacity: scratchCap,
+                analysisMono: monoPtr,
+                analysisMonoCapacity: monoCap,
+                channelCount: channels,
+                tapBufferIndex: tapBufferIndex,
+                renderHeartbeat: heartbeatPtr
+            ))
+            #endif
+            resources.rtContext = ctxPtr
+
+            // 7. Build AVAudioEngine graph: source -> eq(24 fixed slots) -> limiter -> -1 dB ceiling -> outputNode
+            let avEngine = AVAudioEngine()
+
+            var hwID = outputDeviceID
+            guard let outAU = avEngine.outputNode.audioUnit else {
+                throw CoreAudioError.missingAudioUnit
+            }
+            try caCheck(
+                AudioUnitSetProperty(
+                    outAU,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global, 0,
+                    &hwID, UInt32(MemoryLayout<AudioDeviceID>.size)
+                ),
+                "AVAudioEngine çıkış cihazı ayarlanamadı"
+            )
+
+            guard let avFormat = AVAudioFormat(
+                standardFormatWithSampleRate: usedRate,
+                channels: AVAudioChannelCount(channels)
+            ) else {
+                throw CoreAudioError.invalidAudioFormat
+            }
+
+            let source = try makeRTSourceNode(format: avFormat, ctx: ctxPtr)
+            resources.sourceNode = source
+
+            let eqNode = AVAudioUnitEQ(numberOfBands: AudioEngine.maxBands)
+            initializeFixedEQSlots(eqNode, sampleRate: usedRate)
+            resources.eq = eqNode
+
+            let limDesc = AudioComponentDescription(
+                componentType: kAudioUnitType_Effect,
+                componentSubType: kAudioUnitSubType_PeakLimiter,
+                componentManufacturer: kAudioUnitManufacturer_Apple,
+                componentFlags: 0, componentFlagsMask: 0
+            )
+            let lim = AVAudioUnitEffect(audioComponentDescription: limDesc)
+            let ceilingMixer = AVAudioMixerNode()
+
+            avEngine.attach(source)
+            avEngine.attach(eqNode)
+            avEngine.attach(lim)
+            avEngine.attach(ceilingMixer)
+
+            // Configure limiter & post-limiter -1.0 dB ceiling AFTER `attach` (AVAudioMixerNode
+            // ignores `outputVolume` set prior to graph attachment).
+            try caCheck(
+                AudioUnitSetParameter(lim.audioUnit, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.007, 0),
+                "Limiter attack ayarlanamadı"
+            )
+            try caCheck(
+                AudioUnitSetParameter(lim.audioUnit, kLimiterParam_DecayTime, kAudioUnitScope_Global, 0, 0.080, 0),
+                "Limiter decay ayarlanamadı"
+            )
+            try caCheck(
+                AudioUnitSetParameter(lim.audioUnit, kLimiterParam_PreGain, kAudioUnitScope_Global, 0, 0.0, 0),
+                "Limiter preGain ayarlanamadı"
+            )
+            resources.limiter = lim
+            resources.postCeilingNode = ceilingMixer
+            applyResolvedEQ(to: eqNode, limiter: lim, ceilingNode: ceilingMixer)
+
+            avEngine.connect(source, to: eqNode, format: avFormat)
+            avEngine.connect(eqNode, to: lim, format: avFormat)
+            avEngine.connect(lim, to: ceilingMixer, format: avFormat)
+            avEngine.connect(ceilingMixer, to: avEngine.outputNode, format: avFormat)
+
+            // Observe AVAudioEngineConfigurationChange so sample-rate/buffer changes recover cleanly (RT-1).
+            let capturedGen = gen
+            resources.configChangeObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: avEngine,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.startGeneration == capturedGen, self.resources.engine != nil else { return }
+                    self.handleHardwareReconfiguration()
+                }
+            }
+
+            try avEngine.start()
+            resources.engine = avEngine
+
+            // 8. Install `@convention(c)` IOProc directly (zero ObjC block thunk, zero ARC).
+            var newProcID: AudioDeviceIOProcID?
+            try caCheck(
+                AudioDeviceCreateIOProcID(newAggID, poiseIOProc, UnsafeMutableRawPointer(ctxPtr), &newProcID),
+                "IOProc oluşturulamadı"
+            )
+            resources.procID = newProcID
+
+            try caCheck(
+                AudioDeviceStart(newAggID, newProcID),
+                "Aggregate device başlatılamadı"
+            )
+
+            isRunning = true
+            started = true
+            startWatchdog()
+            onStateChange?()
+        } catch is CancellationError {
+            // Cancelled cleanly by stop/reconcile/reconfigure; `defer` tears down partial resources.
+        } catch {
+            lastError = error.localizedDescription
+            onStateChange?()
+        }
+    }
+
+    /// Creates the private aggregate device for the process tap while preventing duplex
+    /// microphone stream contamination (RT-2).
+    /// - For output-only devices (`subDeviceInputBufferCount == 0`, e.g. built-in 3.5 mm jack):
+    ///   includes `outputUID` as main clock sub-device with drift compensation (`tapBufferIndex = 0`).
+    /// - For duplex devices (`subDeviceInputBufferCount > 0`, e.g. BlackHole 2ch, USB DAC+mic):
+    ///   prefers a tap-only aggregate (zero mic streams opened, `tapBufferIndex = 0`); falls back
+    ///   to clock-synced aggregate with exact `tapBufferIndex = subDeviceInputBufferCount` only if
+    ///   the tap-only aggregate cannot match the device sample rate.
+    private func createAggregateDevice(
+        outputUID: String,
+        tapUUID: UUID,
+        subDeviceInputBufferCount subInBufs: Int,
+        targetSampleRate: Double
+    ) throws -> (AudioObjectID, Int) {
+        if subInBufs > 0 {
+            let tapOnlyDesc: [String: Any] = [
+                kAudioAggregateDeviceNameKey: "Poise-TapOnly",
+                kAudioAggregateDeviceUIDKey: UUID().uuidString,
+                kAudioAggregateDeviceIsPrivateKey: true,
+                kAudioAggregateDeviceIsStackedKey: false,
+                kAudioAggregateDeviceTapAutoStartKey: true,
+                kAudioAggregateDeviceTapListKey: [
+                    [
+                        kAudioSubTapDriftCompensationKey: true,
+                        kAudioSubTapUIDKey: tapUUID.uuidString,
+                    ]
+                ],
+            ]
+            var tapOnlyAgg = AudioObjectID(kAudioObjectUnknown)
+            if AudioHardwareCreateAggregateDevice(tapOnlyDesc as CFDictionary, &tapOnlyAgg) == noErr,
+               tapOnlyAgg != kAudioObjectUnknown {
+                let inBufs = deviceInputBufferCount(tapOnlyAgg)
+                let aggRate = getDeviceNominalSampleRate(tapOnlyAgg) ?? targetSampleRate
+                if inBufs == 1 && abs(aggRate - targetSampleRate) <= 1.0 {
+                    return (tapOnlyAgg, 0)
+                }
+                _ = AudioHardwareDestroyAggregateDevice(tapOnlyAgg)
+            }
+        }
+
+        let aggDesc: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "Poise-Aggregate",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceMainSubDeviceKey: outputUID,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceSubDeviceListKey: [
+                [kAudioSubDeviceUIDKey: outputUID]
+            ],
+            kAudioAggregateDeviceTapListKey: [
+                [
+                    kAudioSubTapDriftCompensationKey: true,
+                    kAudioSubTapUIDKey: tapUUID.uuidString,
+                ]
+            ],
+        ]
+        var newAggID = AudioObjectID(kAudioObjectUnknown)
+        try caCheck(
+            AudioHardwareCreateAggregateDevice(aggDesc as CFDictionary, &newAggID),
+            "Aggregate device oluşturulamadı"
+        )
+        let aggInBufs = deviceInputBufferCount(newAggID)
+        // CoreAudio appends the process tap stream AFTER sub-device input streams (`0..<subInBufs`).
+        let tapIdx: Int
+        if aggInBufs > subInBufs {
+            tapIdx = aggInBufs - 1
+        } else {
+            tapIdx = max(0, aggInBufs - 1)
+        }
+        return (newAggID, tapIdx)
+    }
+
+    // MARK: Stop & Watchdog
+
+    private func startWatchdog() {
+        stopWatchdog()
+        lastObservedHeartbeat = resources.rtContext?.pointee.renderHeartbeat.pointee.load(ordering: .relaxed) ?? 0
+        stalledWatchdogTicks = 0
+
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.checkWatchdog()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        watchdogTimer = timer
+    }
+
+    private func stopWatchdog() {
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
+        stalledWatchdogTicks = 0
+    }
+
+    private func checkWatchdog() {
+        guard isRunning else {
+            stopWatchdog()
+            return
+        }
+        guard let eng = resources.engine else {
+            handleHardwareReconfiguration()
+            return
+        }
+        if !eng.isRunning {
+            handleHardwareReconfiguration()
+            return
+        }
+        if let ctx = resources.rtContext {
+            let hb = ctx.pointee.renderHeartbeat.pointee.load(ordering: .relaxed)
+            if hb == lastObservedHeartbeat {
+                stalledWatchdogTicks += 1
+                if stalledWatchdogTicks >= 2 {
+                    handleHardwareReconfiguration()
+                }
+            } else {
+                lastObservedHeartbeat = hb
+                stalledWatchdogTicks = 0
+            }
+        }
+    }
+
+    private func teardownAudioResources() {
+        stopWatchdog()
+        resources.teardownAudio()
+    }
+
+    private func stopCore() {
+        startGeneration &+= 1
+        startTask?.cancel()
+        startTask = nil
+        reconfigGeneration &+= 1
+        reconfigTask?.cancel()
+        reconfigTask = nil
+
+        let wasRunning = isRunning
+        isRunning = false
+        // Always tear down unconditionally — never early-return on `!isRunning`.
+        teardownAudioResources()
+        if wasRunning { onStateChange?() }
+    }
+
+    // MARK: Permanent 24-Slot EQ Application (zero slot permutation, zero band.bypass clicks)
+
+    /// Initializes all 24 permanent `AVAudioUnitEQ` slots once at engine creation with
+    /// `bypass = false` across every slot and exact RBJ pre-compensated bandwidths.
+    private func initializeFixedEQSlots(_ node: AVAudioUnitEQ, sampleRate sr: Double) {
+        let count = node.bands.count
+
+        // Slots 0..9: default to XM5 baseline geometries at 0 dB gain.
+        for i in 0..<Self.baselineSlotCount where (Self.baselineSlotStart + i) < count {
+            let nb = node.bands[Self.baselineSlotStart + i]
+            if i < chuIIBaseline.count {
+                let b = chuIIBaseline[i]
+                nb.filterType = b.filterType.avType
+                nb.frequency = b.frequency
+                nb.bandwidth = effectiveAppleBandwidth(for: b, sampleRate: sr)
+            } else {
+                nb.filterType = .parametric
+                nb.frequency = 1000
+                nb.bandwidth = 1.0
+            }
+            nb.gain = 0
+            nb.bypass = false
+        }
+
+        // Slots 10..13: genre delta / voice slots initialized flat at 0 dB.
+        let defaultGenreFreqs: [Float] = [100, 500, 2500, 8000]
+        for i in 0..<Self.genreSlotCount where (Self.genreSlotStart + i) < count {
+            let nb = node.bands[Self.genreSlotStart + i]
+            nb.filterType = .parametric
+            nb.frequency = defaultGenreFreqs[i]
+            nb.bandwidth = EQPreset.applePrewarpedBandwidth(constQBandwidth: 1.0, frequency: defaultGenreFreqs[i], sampleRate: sr)
+            nb.gain = 0
+            nb.bypass = false
+        }
+
+        #if !APP_STORE
+        // Slots 14..21: permanently pinned 8 Mix-Fixer mastering bands.
+        for i in 0..<Self.mixFixerSlotCount where (Self.mixFixerSlotStart + i) < count {
+            let spec = Self.mixFixerSlotSpecs[i]
+            let nb = node.bands[Self.mixFixerSlotStart + i]
+            nb.filterType = spec.type.avType
+            nb.frequency = spec.freq
+            nb.bandwidth = (spec.type == .parametric)
+                ? EQPreset.applePrewarpedBandwidth(constQBandwidth: spec.bw, frequency: spec.freq, sampleRate: sr)
+                : spec.bw
+            nb.gain = 0
+            nb.bypass = false
+        }
+        #endif
+
+        // Slots 22..23: permanently pinned 2 LoudnessCompensation shelves.
+        let shelfBW = EQPreset.constantQBandwidth(forQ: Float(1.0 / 2.0.squareRoot()))
+        if Self.loudnessLowSlot < count {
+            let nb = node.bands[Self.loudnessLowSlot]
+            nb.filterType = .lowShelf
+            nb.frequency = LoudnessCompensation.lowShelfHz
+            nb.bandwidth = shelfBW
+            nb.gain = 0
+            nb.bypass = false
+        }
+        if Self.loudnessHighSlot < count {
+            let nb = node.bands[Self.loudnessHighSlot]
+            nb.filterType = .highShelf
+            nb.frequency = LoudnessCompensation.highShelfHz
+            nb.bandwidth = shelfBW
+            nb.gain = 0
+            nb.bypass = false
+        }
+    }
+
+    private func effectiveAppleBandwidth(for band: EQBand, sampleRate sr: Double) -> Float {
+        if band.filterType == .parametric {
+            return EQPreset.applePrewarpedBandwidth(
+                constQBandwidth: band.bandwidth,
+                frequency: band.frequency,
+                sampleRate: sr
+            )
+        }
+        return band.bandwidth
+    }
+
+    private func applyResolvedEQ(
+        to node: AVAudioUnitEQ,
+        limiter: AVAudioUnitEffect?,
+        ceilingNode: AVAudioMixerNode?
+    ) {
+        let state = resolvedState()
+        let sr = analysisSampleRate > 0 ? analysisSampleRate : 48000
+        let count = node.bands.count
+
+        // Permanent fixed-slot writes: NEVER toggle `nodeBand.bypass = true` during playback
+        // (Apple AUNBandEQ internally smooths fixed-slot gain & globalGain linearly over 30.0 ms
+        // with zero Swift gain-slewing timer needed). For idle baseline/genre slots, ramp ONLY
+        // `gain = 0.0` while preserving previous frequency/filterType so live switches never sweep
+        // an active resonance.
+
+        // 1. Hardware baseline (slots 0..9)
+        for i in 0..<Self.baselineSlotCount where (Self.baselineSlotStart + i) < count {
+            let nb = node.bands[Self.baselineSlotStart + i]
+            if i < state.baselineBands.count {
+                let b = state.baselineBands[i]
+                let avType = b.filterType.avType
+                if nb.filterType != avType { nb.filterType = avType }
+                if abs(nb.frequency - b.frequency) > 1e-3 { nb.frequency = b.frequency }
+                let bw = effectiveAppleBandwidth(for: b, sampleRate: sr)
+                if abs(nb.bandwidth - bw) > 1e-5 { nb.bandwidth = bw }
+                if abs(nb.gain - b.gain) > 1e-5 { nb.gain = b.gain }
+            } else {
+                if abs(nb.gain) > 1e-5 { nb.gain = 0 }
+            }
+            if nb.bypass { nb.bypass = false }
+        }
+
+        // 2. Genre delta / standalone bands (slots 10..13)
+        for i in 0..<Self.genreSlotCount where (Self.genreSlotStart + i) < count {
+            let nb = node.bands[Self.genreSlotStart + i]
+            if i < state.genreBands.count {
+                let b = state.genreBands[i]
+                let avType = b.filterType.avType
+                if nb.filterType != avType { nb.filterType = avType }
+                if abs(nb.frequency - b.frequency) > 1e-3 { nb.frequency = b.frequency }
+                let bw = effectiveAppleBandwidth(for: b, sampleRate: sr)
+                if abs(nb.bandwidth - bw) > 1e-5 { nb.bandwidth = bw }
+                if abs(nb.gain - b.gain) > 1e-5 { nb.gain = b.gain }
+            } else {
+                if abs(nb.gain) > 1e-5 { nb.gain = 0 }
+            }
+            if nb.bypass { nb.bypass = false }
+        }
+
+        #if !APP_STORE
+        // 3. Mix-Fixer fixed 8 bands (slots 14..21) — ONLY gain mutates; bypass stays false!
+        for i in 0..<Self.mixFixerSlotCount where (Self.mixFixerSlotStart + i) < count {
+            let nb = node.bands[Self.mixFixerSlotStart + i]
+            let g = state.mixFixerGains[i]
+            if abs(nb.gain - g) > 1e-5 { nb.gain = g }
+            if nb.bypass { nb.bypass = false }
+        }
+        #endif
+
+        // 4. LoudnessCompensation fixed 2 shelves (slots 22..23) — ONLY gain mutates; bypass stays false!
+        if Self.loudnessLowSlot < count {
+            let nb = node.bands[Self.loudnessLowSlot]
+            if abs(nb.gain - state.loudnessLowGain) > 1e-5 { nb.gain = state.loudnessLowGain }
+            if nb.bypass { nb.bypass = false }
+        }
+        if Self.loudnessHighSlot < count {
+            let nb = node.bands[Self.loudnessHighSlot]
+            if abs(nb.gain - state.loudnessHighGain) > 1e-5 { nb.gain = state.loudnessHighGain }
+            if nb.bypass { nb.bypass = false }
+        }
+
+        if abs(node.globalGain - state.globalGainDB) > 1e-5 {
+            node.globalGain = state.globalGainDB
+        }
+
+        let bypassChain = bypassed || state.isEffectivelyFlat
+        if node.bypass != bypassChain { node.bypass = bypassChain }
+        if let limiter, limiter.bypass != bypassChain { limiter.bypass = bypassChain }
+        let ceilingLinear: Float = bypassChain ? 1.0 : Self.postLimiterCeilingLinear
+        if let ceilingNode, abs(ceilingNode.outputVolume - ceilingLinear) > 1e-5 {
+            ceilingNode.outputVolume = ceilingLinear
+        }
+    }
+
+    private func applyPreset() {
+        guard let eq = resources.eq else { return }
+        applyResolvedEQ(
+            to: eq,
+            limiter: resources.limiter,
+            ceilingNode: resources.postCeilingNode
+        )
+    }
+
+    // MARK: CoreAudio & Sleep/Wake Lifecycle Listeners (RT-1, RT-9, E2E-8)
+
+    private func installDeviceChangeListener() {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.handleDeviceChange()
+                }
+            }
+        }
+        resources.defaultDeviceListener = block
+        _ = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &addr,
+            DispatchQueue.main, block
+        )
+        updateHardwareDeviceListeners()
+        updateVolumeListener()
+    }
+
+    private func installSleepWakeObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        resources.sleepObserver = nc.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.resumeAfterWake = self.userWantsEQ
+                self.stopCore()
+            }
+        }
+
+        resources.wakeObserver = nc.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let shouldResume = self.resumeAfterWake || self.userWantsEQ
+                self.resumeAfterWake = false
+                guard shouldResume else { return }
+                self.scheduleCoalescedRebuild(delayNanoseconds: 500_000_000)
+            }
+        }
+    }
+
+    /// (Re)attaches CoreAudio listeners for data source (`ispk` <-> `hdpn`), nominal sample rate,
+    /// stream configuration, and device-is-alive to the current default output device.
+    private func updateHardwareDeviceListeners() {
+        let newDevice = (try? getDefaultOutputDeviceID()) ?? kAudioObjectUnknown
+        guard newDevice != resources.observedHardwareDevice else { return }
+
+        resources.removeHardwareListeners()
+        resources.observedHardwareDevice = newDevice
+        guard newDevice != kAudioObjectUnknown else { return }
+
+        let block = resources.hardwareDeviceListener ?? { [weak self] count, addressesPtr in
+            var isDataSource = false
+            var isReconfig = false
+            let addresses = UnsafeBufferPointer(start: addressesPtr, count: Int(count))
+            for addr in addresses {
+                if addr.mSelector == kAudioDevicePropertyDataSource {
+                    isDataSource = true
+                } else {
+                    isReconfig = true
+                }
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if isDataSource {
+                        self?.handleDeviceChange()
+                    } else if isReconfig {
+                        self?.handleHardwareReconfiguration()
+                    }
+                }
+            }
+        }
+        resources.hardwareDeviceListener = block
+
+        let candidateAddresses: [AudioObjectPropertyAddress] = [
+            .init(mSelector: kAudioDevicePropertyDataSource, mScope: kAudioObjectPropertyScopeOutput,
+                  mElement: kAudioObjectPropertyElementMain),
+            .init(mSelector: kAudioDevicePropertyNominalSampleRate, mScope: kAudioObjectPropertyScopeOutput,
+                  mElement: kAudioObjectPropertyElementMain),
+            .init(mSelector: kAudioDevicePropertyNominalSampleRate, mScope: kAudioObjectPropertyScopeGlobal,
+                  mElement: kAudioObjectPropertyElementMain),
+            .init(mSelector: kAudioDevicePropertyStreamConfiguration, mScope: kAudioObjectPropertyScopeOutput,
+                  mElement: kAudioObjectPropertyElementMain),
+            .init(mSelector: kAudioDevicePropertyDeviceIsAlive, mScope: kAudioObjectPropertyScopeGlobal,
+                  mElement: kAudioObjectPropertyElementMain),
+        ]
+
+        var registered: [AudioObjectPropertyAddress] = []
+        for var addr in candidateAddresses where AudioObjectHasProperty(newDevice, &addr) {
+            if AudioObjectAddPropertyListenerBlock(newDevice, &addr, DispatchQueue.main, block) == noErr {
+                registered.append(addr)
+            }
+        }
+        resources.observedHardwareAddresses = registered
+    }
+
+    /// (Re)attach the volume listener to the current default output and read its volume.
+    private func updateVolumeListener() {
+        let device = (try? getDefaultOutputDeviceID()) ?? kAudioObjectUnknown
+        if device != resources.volumeObservedDevice {
+            resources.removeVolumeListeners()
+            resources.volumeObservedDevice = device
+            if device != kAudioObjectUnknown {
+                let block = resources.volumeListener ?? { [weak self] _, _ in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.handleVolumeChange() } }
+                }
+                resources.volumeListener = block
+                var registered: [AudioObjectPropertyAddress] = []
+                for var addr in Self.volumeAddresses where AudioObjectHasProperty(device, &addr) {
+                    if AudioObjectAddPropertyListenerBlock(device, &addr, DispatchQueue.main, block) == noErr {
+                        registered.append(addr)
+                    }
+                }
+                resources.observedVolumeAddresses = registered
+            }
+        }
+        outputVolumeDB = Self.readVolumeDB(device)
+    }
+
+    private func handleVolumeChange() {
+        let volume = Self.readVolumeDB(resources.volumeObservedDevice)
+        if let a = volume, let b = outputVolumeDB, abs(a - b) < 0.1 { return }
+        outputVolumeDB = volume
+        guard loudnessCompensationEnabled, activeProfile == .chuII else { return }
+        applyPreset()
+        onStateChange?()
+    }
+
+    private static func readVolumeDB(_ device: AudioObjectID) -> Double? {
+        guard device != kAudioObjectUnknown else { return nil }
+        for element in [kAudioObjectPropertyElementMain, 1] as [AudioObjectPropertyElement] {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeDecibels,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: element
+            )
+            guard AudioObjectHasProperty(device, &addr) else { continue }
+            var value = Float32(0)
+            var size = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &value) == noErr {
+                return Double(value)
+            }
+        }
+        return nil
+    }
+
+    private func handleHardwareReconfiguration() {
+        guard !isRestarting else { return }
+        // Immediately tear down tap & engine so the system can NEVER stay muted during
+        // sample-rate or hardware stream reconfiguration (RT-1).
+        stopCore()
+        guard userWantsEQ else { return }
+        scheduleCoalescedRebuild(delayNanoseconds: 120_000_000)
+    }
+
+    private func scheduleCoalescedRebuild(delayNanoseconds: UInt64) {
+        reconfigTask?.cancel()
+        reconfigGeneration &+= 1
+        let gen = reconfigGeneration
+        reconfigTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
+            guard !Task.isCancelled, let self, gen == self.reconfigGeneration else { return }
+            self.reconfigTask = nil
+            self.refreshDeviceName()
+            self.updateHardwareDeviceListeners()
+            self.updateVolumeListener()
+            self.reconcile()
+        }
+    }
+
+    private func handleDeviceChange() {
+        guard !isRestarting else { return }
+        isRestarting = true
+        defer { isRestarting = false }
+
+        refreshDeviceName()
+        updateHardwareDeviceListeners()
+        updateVolumeListener()
+
+        stopCore()
+        if userWantsEQ && shouldProcessForCurrentDevice() {
+            bypassReason = nil    // E2E-8: always clear stale bypassReason when processing resumes!
+            beginStart()
+        }
+        onStateChange?()
+    }
+}
