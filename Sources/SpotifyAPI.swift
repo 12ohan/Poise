@@ -66,7 +66,7 @@ struct SpotifyTrack: Decodable, Equatable {
     let duration_ms: Int?
     let album: Album?
 
-    var primaryArtist: String { artists.first?.name ?? "Bilinmeyen" }
+    var primaryArtist: String { artists.first?.name ?? L.t("Unknown", "Bilinmeyen") }
     /// Medium album-art URL (Spotify returns 640/300/64 px; pick the middle one).
     var artworkURL: String? {
         let imgs = album?.images ?? []

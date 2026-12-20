@@ -843,9 +843,12 @@ final class AutoPresetSelector {
             }
             onStatusChange?()
         } else {
-            let lookahead = nextTrackInfo.map { "  ⤴ sıradaki: \($0)" } ?? ""
-            lastDetection = "YT Music: \(current.artist) — \(current.title)\(lookahead)"
-            onStatusChange?()
+            let lookahead = nextTrackInfo.map { L.t("  ⤴ next: ", "  ⤴ sıradaki: ") + $0 } ?? ""
+            let updated = "YT Music: \(current.artist) — \(current.title)\(lookahead)"
+            if updated != lastDetection {
+                lastDetection = updated
+                onStatusChange?()
+            }
         }
         return true
     }
@@ -930,9 +933,12 @@ final class AutoPresetSelector {
             prefetchTask = Task { [weak self] in await self?.prefetchNext() }
         } else {
             // Same track — keep status fresh but don't churn.
-            let lookahead = nextTrackInfo.map { "  ⤴ sıradaki: \($0)" } ?? ""
-            lastDetection = "Spotify: \(item.primaryArtist) — \(item.name)\(lookahead)"
-            onStatusChange?()
+            let lookahead = nextTrackInfo.map { L.t("  ⤴ next: ", "  ⤴ sıradaki: ") + $0 } ?? ""
+            let updated = "Spotify: \(item.primaryArtist) — \(item.name)\(lookahead)"
+            if updated != lastDetection {
+                lastDetection = updated
+                onStatusChange?()
+            }
         }
     }
 

@@ -19,13 +19,16 @@ final class SpotifyAuth {
     static let scope = "user-read-currently-playing user-read-playback-state"
 
     private(set) var clientID: String?
+    private var hasRefreshToken: Bool
+    private var activeOAuthServer: SpotifyOAuthServer?
 
     init() {
         self.clientID = SpotifyKeychain.get(.clientID)
+        self.hasRefreshToken = SpotifyKeychain.get(.refreshToken) != nil
     }
 
     var isConnected: Bool {
-        return SpotifyKeychain.get(.refreshToken) != nil && clientID != nil
+        return hasRefreshToken && clientID != nil
     }
 
     // MARK: - Connect flow
@@ -62,7 +65,12 @@ final class SpotifyAuth {
         ]
         guard let authURL = comps.url else { throw AuthError.urlBuildFailed }
 
+        activeOAuthServer?.stop()
         let server = SpotifyOAuthServer(port: Self.callbackPort)
+        activeOAuthServer = server
+        defer {
+            if activeOAuthServer === server { activeOAuthServer = nil }
+        }
 
         // Start listener BEFORE opening the browser, so the redirect always lands.
         let codeTask = Task<String, Error> {
@@ -76,6 +84,9 @@ final class SpotifyAuth {
     }
 
     func disconnect() {
+        activeOAuthServer?.stop()
+        activeOAuthServer = nil
+        hasRefreshToken = false
         SpotifyKeychain.set(nil, for: .accessToken)
         SpotifyKeychain.set(nil, for: .refreshToken)
         SpotifyKeychain.set(nil, for: .expiresAt)
@@ -121,6 +132,7 @@ final class SpotifyAuth {
         SpotifyKeychain.set(decoded.access_token, for: .accessToken)
         if let newRefresh = decoded.refresh_token {
             SpotifyKeychain.set(newRefresh, for: .refreshToken)
+            hasRefreshToken = true
         }
         let expiresAt = Date().addingTimeInterval(TimeInterval(decoded.expires_in))
         SpotifyKeychain.set(ISO8601DateFormatter().string(from: expiresAt), for: .expiresAt)
@@ -148,6 +160,7 @@ final class SpotifyAuth {
         let decoded = try JSONDecoder().decode(TokenResponse.self, from: data)
         SpotifyKeychain.set(decoded.access_token,  for: .accessToken)
         SpotifyKeychain.set(decoded.refresh_token, for: .refreshToken)
+        hasRefreshToken = (decoded.refresh_token != nil)
         let expiresAt = Date().addingTimeInterval(TimeInterval(decoded.expires_in))
         SpotifyKeychain.set(ISO8601DateFormatter().string(from: expiresAt), for: .expiresAt)
     }

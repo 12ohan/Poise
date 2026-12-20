@@ -77,12 +77,24 @@ final class SpotifyOAuthServer: Sendable {
                 listener.newConnectionHandler = { conn in
                     conn.start(queue: ioQueue)
                     Self.readRequest(on: conn) { rawRequest in
+                        // Ignore speculative empty connections or non-callback browser requests (e.g. /favicon.ico)
+                        // so they don't abort the OAuth flow before Spotify's /cb redirect arrives.
+                        guard Self.isCallbackRequest(rawRequest) else {
+                            if rawRequest.isEmpty {
+                                conn.cancel()
+                            } else {
+                                Self.sendHTTPResponse(status: "404 Not Found", body: "", on: conn) {
+                                    conn.cancel()
+                                }
+                            }
+                            return
+                        }
                         let (code, returnedState) = Self.parseCodeAndState(from: rawRequest)
                         let success = code != nil && returnedState == expectedState
                         let body = success
                             ? "<!doctype html><meta charset=utf-8><title>" + L.t("Connected", "Bağlandı") + "</title><body style='font:16px -apple-system;text-align:center;margin-top:80px;color:#1db954'>" + L.t("✓ Poise connected to Spotify.", "✓ Poise Spotify'a bağlandı.") + "<br><span style='color:#666;font-size:13px'>" + L.t("You can close this tab.", "Bu sekmeyi kapatabilirsin.") + "</span></body>"
                             : "<!doctype html><meta charset=utf-8><title>" + L.t("Error", "Hata") + "</title><body style='font:16px -apple-system;text-align:center;margin-top:80px;color:#c00'>" + L.t("✗ Connection failed.", "✗ Bağlantı başarısız.") + "<br><span style='color:#666;font-size:13px'>" + L.t("Go back to Poise and try again.", "Poise'a geri dönüp tekrar dene.") + "</span></body>"
-                        Self.sendHTTPResponse(body: body, on: conn) {
+                        Self.sendHTTPResponse(status: "200 OK", body: body, on: conn) {
                             conn.cancel()
                             if let code, returnedState == expectedState {
                                 sessionState.finish(with: .success(code))
@@ -124,9 +136,17 @@ final class SpotifyOAuthServer: Sendable {
         }
     }
 
-    private static func sendHTTPResponse(body: String, on conn: NWConnection, completion: @escaping @Sendable () -> Void) {
+    private static func isCallbackRequest(_ request: String) -> Bool {
+        guard let firstLine = request.components(separatedBy: "\r\n").first,
+              let pathPart = firstLine.components(separatedBy: " ").dropFirst().first
+        else { return false }
+        let path = pathPart.components(separatedBy: "?").first ?? ""
+        return path == "/cb"
+    }
+
+    private static func sendHTTPResponse(status: String, body: String, on conn: NWConnection, completion: @escaping @Sendable () -> Void) {
         let response = """
-        HTTP/1.1 200 OK\r
+        HTTP/1.1 \(status)\r
         Content-Type: text/html; charset=utf-8\r
         Content-Length: \(body.utf8.count)\r
         Connection: close\r

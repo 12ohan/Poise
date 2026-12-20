@@ -750,7 +750,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
                                           "Poise Spotify hesabına bağlı. Pre-fetch aktif.\n\nBağlantıyı kaldırmak ister misin?")
             alert.addButton(withTitle: loc.t("Stay connected", "Bağlı tut"))
             alert.addButton(withTitle: loc.t("Disconnect", "Bağlantıyı kaldır"))
-            if alert.runModal() == .alertSecondButtonReturn { auth.disconnect(); syncVM() }
+            if alert.runModal() == .alertSecondButtonReturn { auth.disconnect(); syncVM(forceCurve: true) }
             return
         }
         if auth.clientID == nil || auth.clientID?.isEmpty == true { promptForClientID(); return }
@@ -800,10 +800,10 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         Task { @MainActor in
             do {
                 try await autoSelector.spotifyAuth.connect()
+                syncVM(forceCurve: true)
                 presentAlert(title: Loc.shared.t("Spotify connected ✓", "Spotify bağlandı ✓"),
                              body: Loc.shared.t("Pre-fetch active. In automatic preset mode the next track is prepared in advance.",
                                                 "Pre-fetch aktif. Otomatik preset modunda sıradaki şarkı önceden hazırlanır."))
-                syncVM()
             } catch {
                 presentAlert(title: Loc.shared.t("Connection failed", "Bağlantı başarısız"),
                              body: error.localizedDescription)
