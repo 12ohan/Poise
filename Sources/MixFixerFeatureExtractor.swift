@@ -688,7 +688,19 @@ final class MixFixerFeatureExtractor {
 
     /// Extract exact `band_feats` [1, 4, 62, 259] and `band_summary` [1, 62, 4] matching Python `SharedAudioFeatures`.
     /// Returns nil if audio is too short or silent (`rms < minRMS`).
-    func extract(left: [Float], right: [Float], sampleRate: Double, minRMS: Float = 0.0025) -> Features? {
+    ///
+    /// - Parameter maskUltrasonic: Defaults to `true` for v1 SonicMaster-trained weights. Occludes
+    ///   feature bands 59–61 (15.5–22.05 kHz) to the Jamendo MP3-96k floor (Report 1 Arm F1e),
+    ///   eliminating codec/ultrasonic-driven ±3 dB treble swings on modern full-bandwidth & YouTube
+    ///   streams while keeping 0–15.5 kHz intact. Set `false` for raw unmasked parity checks or
+    ///   future v2 full-bandwidth retrained weights.
+    func extract(
+        left: [Float],
+        right: [Float],
+        sampleRate: Double,
+        minRMS: Float = 0.0025,
+        maskUltrasonic: Bool = true
+    ) -> Features? {
         guard let (l44, r44) = resampleTo44100(left: left, right: right, sourceRate: sampleRate) else {
             return nil
         }
@@ -805,6 +817,24 @@ final class MixFixerFeatureExtractor {
             smPtr[smOff + 1] = Float(stdM)
             smPtr[smOff + 2] = p90
             smPtr[smOff + 3] = msClamped
+        }
+
+        // 6. Optional ultrasonic feature occlusion (Report 1 Arm F1e / mixfixer_abx.py `apply_ultrasonic_mask`):
+        //    Replaces ONLY bands 59, 60, 61 (15.5–22.05 kHz) while leaving 0–15.5 kHz and coord_freq untouched.
+        if maskUltrasonic {
+            for b in 59..<Self.nBands {
+                let rowOff = b * T
+                for t in 0..<T {
+                    c0[rowOff + t] = -3.8
+                    c1[rowOff + t] = -3.8
+                    c2[rowOff + t] = 0.0
+                }
+                let smOff = b * 4
+                smPtr[smOff]     = -3.8
+                smPtr[smOff + 1] = 0.05
+                smPtr[smOff + 2] = -3.7
+                smPtr[smOff + 3] = 0.0
+            }
         }
 
         return Features(bandFeats: bfArr, bandSummary: smArr, inputRMS: rms)
