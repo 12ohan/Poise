@@ -48,12 +48,39 @@ fi
 mkdir -p "$(dirname "$OUT_DIR")"
 rm -rf "$OUT_DIR"
 echo "Compiling $SRC_PKG -> $OUT_DIR ..."
-xcrun coremlcompiler compile "$SRC_PKG" "$(dirname "$OUT_DIR")"
 
-# coremlcompiler names the output directory after the .mlpackage stem.
-COMPILED="$(dirname "$OUT_DIR")/$(basename "${HF_SUBDIR%.mlpackage}").mlmodelc"
-if [[ "$COMPILED" != "$OUT_DIR" && -d "$COMPILED" ]]; then
-    mv "$COMPILED" "$OUT_DIR"
+if xcrun --find coremlcompiler >/dev/null 2>&1; then
+    xcrun coremlcompiler compile "$SRC_PKG" "$(dirname "$OUT_DIR")"
+
+    # coremlcompiler names the output directory after the .mlpackage stem.
+    COMPILED="$(dirname "$OUT_DIR")/$(basename "${HF_SUBDIR%.mlpackage}").mlmodelc"
+    if [[ "$COMPILED" != "$OUT_DIR" && -d "$COMPILED" ]]; then
+        mv "$COMPILED" "$OUT_DIR"
+    fi
+elif command -v swift >/dev/null 2>&1; then
+    # CommandLineTools-only macOS installs omit `xcrun coremlcompiler`, so fall back to
+    # compiling directly through the system CoreML.framework (`MLModel.compileModel`).
+    echo "Note: 'xcrun coremlcompiler' not found; compiling via CoreML.framework (MLModel.compileModel)..."
+    swift - "$SRC_PKG" "$OUT_DIR" <<'SWIFT'
+import CoreML
+import Foundation
+
+let args = CommandLine.arguments
+let srcURL = URL(fileURLWithPath: args[1]).standardizedFileURL
+let dstURL = URL(fileURLWithPath: args[2]).standardizedFileURL
+
+let compiledTempURL = try MLModel.compileModel(at: srcURL)
+defer { try? FileManager.default.removeItem(at: compiledTempURL) }
+
+let fm = FileManager.default
+if fm.fileExists(atPath: dstURL.path) {
+    try fm.removeItem(at: dstURL)
+}
+try fm.copyItem(at: compiledTempURL, to: dstURL)
+SWIFT
+else
+    echo "Error: neither 'xcrun coremlcompiler' nor 'swift' (CoreML.framework) is available." >&2
+    exit 1
 fi
 
 if [[ ! -d "$OUT_DIR" ]]; then
