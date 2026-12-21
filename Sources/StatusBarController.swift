@@ -476,7 +476,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         let mfGainsKey = audio.isMusicPresetActive
             ? audio.mixFixerBands.map { String(format: "%.2f", Double($0.gain)) }.joined(separator: ",")
             : ""
-        mfKey = "\(audio.mixFixerActive ? 1 : 0):\(mfGainsKey)"
+        mfKey = String(format: "%d:%.3f:%@", audio.mixFixerActive ? 1 : 0, Double(audio.mixFixerHeadroomScale), mfGainsKey)
         #else
         mfKey = ""
         #endif

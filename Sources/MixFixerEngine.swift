@@ -7,18 +7,20 @@ import Foundation
 /// audio-driven per-track locked mastering state machine (`FLUSHING -> CONVERGING -> LOCKED`):
 ///
 ///   - Primary track-boundary detection works even on unreadable browser tabs:
-///       (a) Inter-track silence gap (`RMS < -45 dBFS` >= 1.5 s followed by `RMS >= -30 dBFS`)
+///       (a) Inter-track silence gap (`RMS < -45 dBFS` >= 1.5 s followed by `RMS >= -38 dBFS`)
 ///       (b) Sustained spectral novelty (62-band zero-mean cosine distance > 0.18 across 2
 ///           consecutive non-overlapping 3 s windows = 6 s sustained shift)
 ///       (c) Opportunistic non-empty metadata `trackKey` fast-path
 ///   - `FLUSHING`: stamps `resetFrameEpoch`, clears accumulator & `trackLUFSOffsetDB`, runs 0 Hz
 ///     CoreML until >= 3.25 s of fresh track audio has entered the stereo ring.
-///   - `CONVERGING` (3..60 s): non-overlapping 3.0 s active windows (`RMS >= -28 dBFS`) updated via
-///     energy-weighted, weight-gated Huber Robbins-Monro (`wSum >= 2.0`, ±2.5 dB clip) with
-///     asymmetric actuation slewing (`alphaCut = 0.55`, `alphaBoost = 0.25`) and slow BS.1770-4
-///     track-LUFS integration.
-///   - `LOCKED`: freezes `thetaRaw` (`0.0 Hz` CoreML!), monitoring only cheap 62-band novelty every
-///     3 s and silence gaps every 1 s.
+///   - `CONVERGING` (3..60 s): non-overlapping 3.0 s active windows (`RMS >= -36 dBFS`) updated via
+///     unbiased energy-weighted, weight-gated Huber Robbins-Monro (`wSum >= 2.0`, ±2.5 dB clip)
+///     with an actuation confidence ramp (prevents quiet-intro slams without biasing `thetaRaw`),
+///     clamp-before-scale strength linearity (`clamp(thetaRaw, ±3.5) * strength`), asymmetric
+///     actuation slewing (`alphaCut = 0.55`, `alphaBoost = 0.35`), and slow BS.1770-4 track-LUFS.
+///   - `LOCKED`: freezes `thetaRaw` (`0.0 Hz` CoreML!), smoothly settles any residual slew lag at
+///     1 Hz without a lock-step jump, and monitors cheap 62-band novelty every 3 s and silence gaps
+///     every 1 s.
 ///   - Built-in continuous SoundAnalysis speech gate (`>= 2` consecutive speech windows) pauses
 ///     Mix-Fixer cleanly on podcasts even on Spotify/YT Music or manual mode.
 @available(macOS 14.2, *)
@@ -64,16 +66,20 @@ final class MixFixerEngine {
         }
     }
 
-    // Thresholds (Report 2 §2.4.2 + RT-6)
+    // Thresholds (Report 2 §2.4.2 + RT-6): strictly monotonic
+    // silenceDecayRMS (-52) < gapQuietRMS (-45) < gapResumeRMS (-38) < activeIntroRMS (-36)
     private nonisolated static let silenceDecayRMS: Float = 0.0025      // -52.0 dBFS
     private nonisolated static let gapQuietRMS: Float = 0.0056234       // -45.0 dBFS
-    private nonisolated static let gapResumeRMS: Float = 0.0316228      // -30.0 dBFS
-    private nonisolated static let activeIntroRMS: Float = 0.0398107    // -28.0 dBFS
+    private nonisolated static let gapResumeRMS: Float = 0.0125893      // -38.0 dBFS
+    private nonisolated static let activeIntroRMS: Float = 0.0158489    // -36.0 dBFS
     private nonisolated static let silenceGapMinSeconds: Double = 1.5
     private nonisolated static let noveltyThreshold: Float = 0.18
     private nonisolated static let alphaCut: Float = 0.55
-    private nonisolated static let alphaBoost: Float = 0.25
+    private nonisolated static let alphaBoost: Float = 0.35
     private nonisolated static let silenceDecayFactor: Float = 0.45
+    private nonisolated static let confidenceRampPriorW: Double = 0.5
+    private nonisolated static let confidenceFullWindows: Double = 6.0
+    private nonisolated static let lockSettleSnapEpsDB: Float = 0.02
 
     private weak var audio: AudioEngine?
     let telemetry = ANETelemetryLogger()
@@ -102,11 +108,22 @@ final class MixFixerEngine {
     var strength: Float = 0.60 {
         didSet {
             strength = min(1.0, max(0.0, strength))
+            guard abs(strength - oldValue) > 1e-6 else { return }
             if enabled {
                 if strength <= 0.0001 {
                     epoch &+= 1
+                    currentGainsDB = Self.zeroGains
+                    audio?.setMixFixerBands(Self.zeroBands, notify: false)
+                    updateAudioMixFixerActive()
+                } else if strength > oldValue {
+                    // Increase headroom reserve before widening live bands so peaks never outrun headroom.
+                    updateAudioMixFixerActive()
+                    applyScaledTarget()
+                } else {
+                    // Narrow live bands before shrinking headroom reserve so peaks never outrun headroom.
+                    applyScaledTarget()
+                    updateAudioMixFixerActive()
                 }
-                applyScaledTarget()
                 onUpdate?()
             }
         }
@@ -170,7 +187,7 @@ final class MixFixerEngine {
     func stopForTermination() {
         epoch &+= 1
         stopLoop()
-        audio?.mixFixerActive = false
+        audio?.setMixFixerHeadroom(active: false, scale: 0.0)
     }
 
     /// Opportunistic metadata fast-path: triggers `TRACK_RESET` ONLY when `trackKey` is non-empty,
@@ -250,10 +267,8 @@ final class MixFixerEngine {
 
     private func updateAudioMixFixerActive() {
         guard let audio else { return }
-        let shouldHoldHeadroom = enabled && !isPausedForNonMusic && !isPausedForSpeech && audio.isMusicPresetActive
-        if audio.mixFixerActive != shouldHoldHeadroom {
-            audio.mixFixerActive = shouldHoldHeadroom
-        }
+        let eligible = enabled && !isPausedForNonMusic && !isPausedForSpeech && audio.isMusicPresetActive && strength > 0.0001
+        audio.setMixFixerHeadroom(active: eligible, scale: eligible ? strength : 0.0)
     }
 
     private func resetGainsToFlat() {
@@ -279,8 +294,8 @@ final class MixFixerEngine {
         pauseReasonPresetName = nil
         lockState = .flushing
         audio?.trackLUFSOffsetDB = 0.0
-        audio?.mixFixerActive = false
         audio?.setMixFixerBands([], notify: false)
+        audio?.setMixFixerHeadroom(active: false, scale: 0.0)
     }
 
     private func resetTrackStateForFlush(audioDriven: Bool, notify: Bool) {
@@ -342,8 +357,8 @@ final class MixFixerEngine {
                 rawPredictedGainsDB = Self.zeroGains
                 currentGainsDB = Self.zeroGains
                 isSilentHold = true
-                audio.mixFixerActive = false
                 audio.setMixFixerBands(Self.zeroBands, notify: false)
+                audio.setMixFixerHeadroom(active: false, scale: 0.0)
                 if notify { onUpdate?() }
             } else {
                 updateAudioMixFixerActive()
@@ -360,8 +375,8 @@ final class MixFixerEngine {
                 rawPredictedGainsDB = Self.zeroGains
                 currentGainsDB = Self.zeroGains
                 isSilentHold = true
-                audio.mixFixerActive = false
                 audio.setMixFixerBands(Self.zeroBands, notify: false)
+                audio.setMixFixerHeadroom(active: false, scale: 0.0)
                 if notify { onUpdate?() }
             } else {
                 updateAudioMixFixerActive()
@@ -376,6 +391,29 @@ final class MixFixerEngine {
         }
     }
 
+    /// Smooth early-convergence actuation confidence (`0...1`) decoupled from the unbiased
+    /// Robbins-Monro estimator `thetaRaw`: attenuates quiet-intro window 1 (~17%) without
+    /// introducing permanent zero-shrinkage bias on quiet tracks or distorting `useHuber` / early-lock.
+    private func convergenceConfidence() -> Float {
+        if lockState == .locked { return 1.0 }
+        let energyConf = wSum / (wSum + Self.confidenceRampPriorW)
+        let windowConf = Double(activeWindows) / Self.confidenceFullWindows
+        return Float(min(1.0, max(energyConf, windowConf)))
+    }
+
+    /// Maps raw predicted gains to applied EQ targets using clamp-before-scale:
+    /// `clamp(raw, -liveClampDB, +liveClampDB) * strength * confidence`.
+    /// Guarantees `|gain_i| <= liveClampDB * strength` at every band so `AudioEngine`'s
+    /// strength-scaled headroom budget is mathematically exact with 0.0% overshoot.
+    private func scaledTarget(for raw: [Float], confidence: Float) -> [Float] {
+        guard strength > 0.0001, confidence > 0.0001 else { return Self.zeroGains }
+        let effScale = strength * min(1.0, max(0.0, confidence))
+        return raw.map { g -> Float in
+            let clampedRaw = min(Self.liveClampDB, max(-Self.liveClampDB, g))
+            return clampedRaw * effScale
+        }
+    }
+
     private func applyScaledTarget() {
         // RT-6: Never resurrect stale gains while silent, paused, or on non-music presets.
         guard !isSilentHold, !isPausedForNonMusic, !isPausedForSpeech,
@@ -385,11 +423,41 @@ final class MixFixerEngine {
             audio?.setMixFixerBands(Self.zeroBands, notify: false)
             return
         }
-        let clamped = rawPredictedGainsDB.map { g -> Float in
-            min(Self.liveClampDB, max(-Self.liveClampDB, g * strength))
+        let target = scaledTarget(for: rawPredictedGainsDB, confidence: convergenceConfidence())
+        currentGainsDB = target
+        audio?.setMixFixerBands(Self.makeEQBands(gainsDB: target), notify: false)
+    }
+
+    /// Smoothly finishes slewing `currentGainsDB` toward the locked target at 1 Hz (0.0 Hz CoreML)
+    /// so transitioning to `.locked` never produces an audible step jump.
+    private func stepLockedSettleIfNeeded() {
+        guard lockState == .locked,
+              !isSilentHold,
+              !isPausedForNonMusic,
+              !isPausedForSpeech,
+              strength > 0.0001,
+              let audio,
+              audio.isMusicPresetActive else { return }
+        let target = scaledTarget(for: thetaRaw, confidence: 1.0)
+        var changed = false
+        var nextGains = currentGainsDB
+        for i in 0..<Self.bandCount {
+            let diff = target[i] - currentGainsDB[i]
+            if abs(diff) <= Self.lockSettleSnapEpsDB {
+                if abs(diff) > 1e-4 {
+                    nextGains[i] = target[i]
+                    changed = true
+                }
+            } else {
+                let alpha: Float = (diff < 0) ? Self.alphaCut : Self.alphaBoost
+                nextGains[i] = currentGainsDB[i] + alpha * diff
+                changed = true
+            }
         }
-        currentGainsDB = clamped
-        audio?.setMixFixerBands(Self.makeEQBands(gainsDB: clamped), notify: false)
+        guard changed else { return }
+        currentGainsDB = nextGains
+        audio.setMixFixerBands(Self.makeEQBands(gainsDB: nextGains), notify: false)
+        onUpdate?()
     }
 
     // MARK: - 1 Hz Heartbeat & Background Worker
@@ -431,6 +499,8 @@ final class MixFixerEngine {
         // Only run background ticks when active on music OR when speech-paused (to detect music resumption).
         guard audio.isMusicPresetActive else { return }
         guard !isPausedForNonMusic || isPausedForSpeech else { return }
+        // Smoothly finish any residual post-lock slew at 1 Hz without running CoreML.
+        stepLockedSettleIfNeeded()
         // Zero @MainActor ring copy: grab only the Sendable ring handle here.
         guard let handle = audio.stereoAnalysisRingHandle else { return }
 
@@ -583,7 +653,7 @@ final class MixFixerEngine {
             return .noop(shortRMS: shortRMS, totalWritten: totalWritten)
         }
 
-        // Quiet intro gate (< -28 dBFS): skip CoreML inference, still return profile for tracking.
+        // Quiet intro gate (< -36 dBFS): skip CoreML inference, still return profile for tracking.
         if stats.rms < Self.activeIntroRMS {
             return .quietConvergeWindow(shortRMS: shortRMS, totalWritten: totalWritten, profile: stats.profile)
         }
@@ -660,7 +730,7 @@ final class MixFixerEngine {
 
     // MARK: - MainActor State Transitions
 
-    /// Tracks inter-track silence gap (`RMS < -45 dBFS` >= 1.5 s followed by `RMS >= -30 dBFS`).
+    /// Tracks inter-track silence gap (`RMS < -45 dBFS` >= 1.5 s followed by `RMS >= -38 dBFS`).
     /// Also cleanly restores a locked/converging track if audio returns after a brief `< 1.5 s`
     /// dramatic pause or quick play/pause tap (never leaving gains permanently halved or
     /// `isSilentHold` wedged true). Returns true if an audio-driven `TRACK_RESET` was triggered.
@@ -808,6 +878,7 @@ final class MixFixerEngine {
 
         case .inferred(let shortRMS, let totalWritten, let rawPred, let profile, let winRMS, let winLUFS, let featMs, let inferMs, let speechGate):
             if updateSilenceGapTracker(shortRMS: shortRMS, totalWritten: totalWritten) { return }
+            if sawSilenceGap { return }
             if let sg = speechGate, applySpeechGate(sg, totalWritten: totalWritten) { return }
             guard !isPausedForNonMusic, !isPausedForSpeech else { return }
 
@@ -876,24 +947,23 @@ final class MixFixerEngine {
 
             let shouldLock = (activeWindows >= Self.maxLockWindows)
                 || (activeWindows >= Self.minEarlyLockWindows && stableWindows >= 2)
-            var nextGains = currentGainsDB
             if shouldLock {
                 lockState = .locked
-                for i in 0..<Self.bandCount {
-                    nextGains[i] = min(Self.liveClampDB, max(-Self.liveClampDB, thetaRaw[i] * strength))
-                }
                 // One final slow LUFS update upon lock.
                 if lufsCount > 0 {
                     let trackLUFS = -0.691 + 10.0 * log10(max(lufsEnergySum / Double(lufsCount), 1e-12))
                     audio.trackLUFSOffsetDB = min(4.0, max(-10.0, trackLUFS - (-14.0)))
                 }
-            } else {
-                // Asymmetric actuation slewing: faster for cuts / peak reduction, slower for boosts.
-                for i in 0..<Self.bandCount {
-                    let target = min(Self.liveClampDB, max(-Self.liveClampDB, thetaRaw[i] * strength))
-                    let alpha = (target < currentGainsDB[i]) ? Self.alphaCut : Self.alphaBoost
-                    nextGains[i] = currentGainsDB[i] + alpha * (target - currentGainsDB[i])
-                }
+            }
+            // Asymmetric actuation slewing: faster for cuts / peak reduction, gentler for boosts.
+            // On lock, freeze `thetaRaw` (0 Hz CoreML) and take a normal slewed step; any residual
+            // gap settles smoothly at 1 Hz in `stepLockedSettleIfNeeded()` with zero lock-step jump.
+            let targets = scaledTarget(for: thetaRaw, confidence: convergenceConfidence())
+            var nextGains = currentGainsDB
+            for i in 0..<Self.bandCount {
+                let target = targets[i]
+                let alpha = (target < currentGainsDB[i]) ? Self.alphaCut : Self.alphaBoost
+                nextGains[i] = currentGainsDB[i] + alpha * (target - currentGainsDB[i])
             }
 
             currentGainsDB = nextGains

@@ -372,7 +372,8 @@ final class AudioEngine {
     #endif
 
     private static let maxRTFrames = 8192
-    private static let postLimiterCeilingLinear: Float = Float(pow(10.0, -1.0 / 20.0))
+    static let postLimiterCeilingDB: Double = -1.0
+    private static let postLimiterCeilingLinear: Float = Float(pow(10.0, postLimiterCeilingDB / 20.0))
 
     #if !APP_STORE
     /// Fixed 8 Mix-Fixer band geometries (frequencies, types, exact constant-Q bandwidths).
@@ -387,10 +388,16 @@ final class AudioEngine {
         (11000.0, .highShelf,  1.899969),
     ]
 
-    /// Static worst-case Mix-Fixer +3.5 dB band stack used to hold a constant headroom budget
-    /// while Mix-Fixer is active so 1 Hz Mix-Fixer updates cause 0.000 dB globalGain pumping.
-    private static let worstCaseMixFixerBands: [EQBand] = mixFixerSlotSpecs.map { spec in
-        EQBand(frequency: spec.freq, gain: 3.5, bandwidth: spec.bw, filterType: spec.type)
+    /// Static strength-scaled worst-case Mix-Fixer (`+3.5 * scale dB`) band stack used to hold a
+    /// constant headroom budget while Mix-Fixer is active so live updates cause 0.000 dB
+    /// `globalGain` pumping while staying mathematically exact with clamp-before-scale strength.
+    private static func worstCaseMixFixerBands(scale: Float) -> [EQBand] {
+        let clampedScale = min(1.0, max(0.0, scale))
+        guard clampedScale > 1e-4 else { return [] }
+        let peakDB = 3.5 * clampedScale
+        return mixFixerSlotSpecs.map { spec in
+            EQBand(frequency: spec.freq, gain: peakDB, bandwidth: spec.bw, filterType: spec.type)
+        }
     }
     #endif
 
@@ -482,12 +489,37 @@ final class AudioEngine {
     }
 
     #if !APP_STORE
-    /// Set by `MixFixerEngine` while Mix-Fixer is active and unpaused on music.
-    /// Holds the static worst-case (+3.5 dB) Mix-Fixer headroom budget so 1 Hz updates cause
-    /// 0.000 dB `globalGain` pumping.
+    /// Set by `MixFixerEngine` while Mix-Fixer is active and unpaused on music with strength > 0.
+    /// Holds a static strength-scaled (`+3.5 * mixFixerHeadroomScale dB`) headroom budget so live
+    /// Mix-Fixer updates cause 0.000 dB `globalGain` pumping without charging a tax at 0% strength.
     var mixFixerActive: Bool = false {
         didSet {
             guard mixFixerActive != oldValue else { return }
+            if !mixFixerActive {
+                mixFixerHeadroomScale = 0.0
+            } else if mixFixerHeadroomScale <= 1e-4 {
+                mixFixerHeadroomScale = 1.0
+            }
+            invalidateResolvedCache()
+            applyPreset()
+            onStateChange?()
+        }
+    }
+
+    private(set) var mixFixerHeadroomScale: Float = 0.0
+
+    /// Atomically updates both active state and strength-scaled headroom budget (`0.0...1.0`)
+    /// in a single cache invalidation + `applyPreset()` pass.
+    func setMixFixerHeadroom(active: Bool, scale: Float) {
+        let clampedScale = active ? min(1.0, max(0.0, scale)) : 0.0
+        let effectiveActive = active && clampedScale > 0.0001
+        guard effectiveActive != mixFixerActive || abs(clampedScale - mixFixerHeadroomScale) > 1e-4 else {
+            return
+        }
+        mixFixerHeadroomScale = effectiveActive ? clampedScale : 0.0
+        if effectiveActive != mixFixerActive {
+            mixFixerActive = effectiveActive
+        } else {
             invalidateResolvedCache()
             applyPreset()
             onStateChange?()
@@ -751,12 +783,28 @@ final class AudioEngine {
             activeMixFixerBands = []
         }
 
-        // Static headroom flag: when Mix-Fixer is active or holding non-zero bands, reserve
-        // constant worst-case +3.5 dB across all 8 Mix-Fixer slots so 1 Hz updates produce
-        // 0.000 dB `globalGain` or LoudnessCompensation pumping (fixes DSP-3).
-        let hasNonZeroMixFixer = activeMixFixerBands.contains(where: { abs($0.gain) > 1e-4 })
-        let holdMixFixerHeadroom = isMusicPresetActive && (mixFixerActive || hasNonZeroMixFixer)
-        let extraHeadroomBands: [EQBand] = holdMixFixerHeadroom ? Self.worstCaseMixFixerBands : []
+        // Static headroom budget: when Mix-Fixer is active or holding non-zero bands, reserve
+        // constant strength-scaled worst-case (`+3.5 * scale dB`) across all 8 Mix-Fixer slots
+        // so live updates produce 0.000 dB `globalGain` or LoudnessCompensation pumping (DSP-3)
+        // while recovering headroom whenever `strength < 1.0` and charging 0.0 dB at `strength = 0%`.
+        let maxActiveMF = activeMixFixerBands.reduce(Float(0)) { max($0, abs($1.gain)) }
+        let requiredScaleFromLive = min(1.0, maxActiveMF / 3.5)
+        let headroomScale: Float
+        if isMusicPresetActive {
+            if mixFixerActive {
+                headroomScale = max(mixFixerHeadroomScale, requiredScaleFromLive)
+            } else if maxActiveMF > 1e-4 {
+                headroomScale = requiredScaleFromLive
+            } else {
+                headroomScale = 0.0
+            }
+        } else {
+            headroomScale = 0.0
+        }
+        let holdMixFixerHeadroom = headroomScale > 1e-4
+        let extraHeadroomBands: [EQBand] = holdMixFixerHeadroom
+            ? Self.worstCaseMixFixerBands(scale: headroomScale)
+            : []
         #else
         let extraHeadroomBands: [EQBand] = []
         #endif
@@ -781,7 +829,8 @@ final class AudioEngine {
                 volumeDB: volume,
                 sampleRate: sr,
                 trackLUFSOffsetDB: _trackLUFSOffsetDB,
-                extraHeadroomBands: extraHeadroomBands
+                extraHeadroomBands: extraHeadroomBands,
+                postCeilingDB: Self.postLimiterCeilingDB
             )
             loudResult = res
             loudnessLow = Float(res.lowGainDB)

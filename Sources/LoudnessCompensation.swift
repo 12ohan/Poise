@@ -195,7 +195,8 @@ enum LoudnessCompensation {
         volumeDB: Double,
         sampleRate: Double = 48000,
         trackLUFSOffsetDB: Double = 0.0,
-        extraHeadroomBands: [EQBand] = []
+        extraHeadroomBands: [EQBand] = [],
+        postCeilingDB: Double = 0.0
     ) -> Result {
         let sr = sampleRate > 0 ? sampleRate : 48000
         let clampedOffset = min(max(trackLUFSOffsetDB, minTrackLUFSOffsetDB), maxTrackLUFSOffsetDB)
@@ -216,7 +217,7 @@ enum LoudnessCompensation {
                 freqs: [1000]
             )[0]
         }
-        var phon = fullScaleProgrammeSPL + volumeDB + clampedOffset + levelAt1kHz(preset)
+        var phon = fullScaleProgrammeSPL + volumeDB + clampedOffset + postCeilingDB + levelAt1kHz(preset)
         var result = Result(preset: preset, phon: phon, lowGainDB: 0, highGainDB: 0)
         for _ in 0..<40 {
             let g = shelfGains(phon: phon, sampleRate: sr)
@@ -224,7 +225,7 @@ enum LoudnessCompensation {
             if g.low > 0.01 || g.high > 0.01 {          // at or above reference: no bands at all
                 p.bands += bands(lowGainDB: g.low, highGainDB: g.high)
             }
-            let next = fullScaleProgrammeSPL + volumeDB + clampedOffset + levelAt1kHz(p)
+            let next = fullScaleProgrammeSPL + volumeDB + clampedOffset + postCeilingDB + levelAt1kHz(p)
             result = Result(preset: p, phon: next, lowGainDB: g.low, highGainDB: g.high)
             if abs(next - phon) < 0.05 { break }
             phon = 0.5 * (phon + next)
