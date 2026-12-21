@@ -5,10 +5,10 @@ Copyright (c) 2026 Rohan Master
 
 SCOPE: This MIT License applies ONLY to the Poise source code authored by the
 copyright holders — the Swift/C/ObjC sources in `Sources/`, `build.sh`, the scripts
-in `scripts/` and `ml-pipeline/`, `tools/abx/`, `Info.plist`, and `Poise.entitlements`.
+in `scripts/` and `ml-pipeline/`, `Info.plist`, and `Poise.entitlements`.
 It does NOT apply to the bundled third-party machine-learning model
-(`Resources/DiscogsEffNet.mlmodelc` and `ml-pipeline/DiscogsEffNet.mlpackage`), which
-is separately licensed under CC BY-NC-SA 4.0 by MTG-UPF. See THIRD-PARTY.md for details.
+(`Resources/DiscogsEffNet.mlmodelc` and `ml-pipeline/DiscogsEffNet.mlpackage`);
+Discogs-EffNet is separately licensed under CC BY-NC-SA 4.0 by MTG-UPF. See THIRD-PARTY.md for details.
 Because that model is NonCommercial, the application AS DISTRIBUTED (with the model
 bundled) may not be used commercially.
 

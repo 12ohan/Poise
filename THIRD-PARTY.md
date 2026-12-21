@@ -143,41 +143,32 @@ complying with those terms and for supplying their own credentials where require
   metadata are not redistributed. Spotify is a trademark of Spotify AB; no affiliation is
   claimed.
 
-- **YouTube Music** — read via the browser's own open `music.youtube.com` tab (page DOM
-  read through AppleScript/JavaScript) to obtain the currently-playing title/artist. No
-  YouTube/Google API is called and no content is redistributed; Poise only reads what is
-  already displayed in the user's browser session. Subject to YouTube's and Google's Terms
-  of Service. YouTube and YouTube Music are trademarks of Google LLC; no affiliation is
-  claimed.
-
 ---
 
-## 5. EQ baseline measurement data (Moondrop Chu II → Harman)
+## 5. EQ baseline measurement data (Sony WH-1000XM5 → Harman Over-Ear 2018)
 
-**Component:** The `chuIIBaseline` parametric-EQ filter set in `Sources/EQPreset.swift`
-(the seven-band correction that every music preset builds on).
+**Component:** The `xm5Baseline` 10-band parametric-EQ filter set in `Sources/EQPreset.swift`
+(the headphone baseline that every music preset builds on when using the built-in 3.5 mm output).
 
 **Basis:** These filter values are **derived from third-party headphone measurements**,
-not authored from scratch. They are the consensus of **three independent AutoEQ
-parametric-EQ fits** for the Moondrop Chu II in-ear monitor toward the
-**Harman in-ear 2019v2** target, all measured on IEC-711 / GRAS RA0045-class couplers,
-from the community project:
+not authored from scratch. They are the 10-band parametric-EQ fit for the **Sony WH-1000XM5**
+(wired, powered on / ANC on) targeting the **Harman Over-Ear 2018** curve, measured on a GRAS
+acoustic fixture by **Oratory1990** and published through the community project:
 
 - **AutoEq** by Jaakko Pasanen — https://github.com/jaakkopasanen/AutoEq
-  (AutoEq is licensed **MIT**; the aggregated measurement results are published under the
+  (`results/oratory1990/over-ear/Sony WH-1000XM5/Sony WH-1000XM5 ParametricEQ.txt`;
+  AutoEq is licensed **MIT**, and the aggregated measurement results are published under the
   repository's terms.)
 
-The three measurement contributors averaged for the Poise baseline, as cited in
-`Sources/EQPreset.swift`, are **HypetheSonics**, **Kazi**, and **Super Review**. Poise's
-baseline is an **average/adaptation** of their published parametric fits, not a verbatim
-copy of any single result file. The **Harman target curve** referenced is research by
-Harman International / Sean Olive et al.; only the correction toward it (not the target
-curve values) is embedded here. The per-genre deltas layered on top of this baseline are
-the Poise author's own engineering judgment (first-party, MIT-licensed).
+The **Harman Over-Ear 2018 target curve** referenced is research by Harman International /
+Sean Olive et al.; only the derived correction filter parameters (not the target curve values)
+are embedded here. The per-genre deltas layered on top of this baseline and the generic
+desktop 2.1 speaker baseline (`desktopSpeakerBaseline`) are first-party engineering judgment
+(MIT-licensed).
 
 No measurement files, target-curve data files, or AutoEq source are redistributed —
-only the derived filter coefficients embedded in `EQPreset.swift`. Product names
-(Moondrop, Chu II) and target names (Harman) are used descriptively; no affiliation or
+only the derived filter coefficients embedded in `Sources/EQPreset.swift`. Product names
+(Sony, WH-1000XM5) and target names (Harman) are used descriptively; no affiliation or
 endorsement is claimed.
 
 ---
@@ -191,8 +182,7 @@ endorsement is claimed.
 | MusicBrainz (runtime API) | Data CC0 / partly CC BY-NC-SA | Descriptive `User-Agent` + ≤ ~1 req/s |
 | Apple iTunes Search API (runtime) | Apple API terms | Comply with Apple terms/rate limits |
 | Spotify Web API (runtime) | Spotify Developer terms | User supplies own credentials; comply with terms |
-| YouTube Music (runtime DOM read) | Google/YouTube ToS | Comply with ToS; reads user's own session only |
-| Chu II EQ baseline | Derived from AutoEq (MIT) measurements | Attribution to AutoEq + measurers (courtesy) |
+| Sony WH-1000XM5 EQ baseline | Derived from Oratory1990 via AutoEq (MIT) | Attribution to Oratory1990 and AutoEq (courtesy) |
 
 ---
 

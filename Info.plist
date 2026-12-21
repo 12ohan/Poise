@@ -18,8 +18,6 @@
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
 	<string>4</string>
-	<key>ITSAppUsesNonExemptEncryption</key>
-	<false/>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
@@ -27,7 +25,7 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>Poise communicates with Spotify, Apple Music, and browsers to read the currently playing track (title and artist) for automatic preset selection, and to send transport commands (previous / play-pause / next) when you use the playback controls.</string>
+	<string>Poise communicates with Spotify, Apple Music, and browsers to read the currently playing track (title and artist) for automatic preset selection, and with Spotify and Apple Music to send transport commands (previous / play-pause / next) when you use the playback controls.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Poise needs audio recording permission to capture system audio and apply the equalizer. Audio is never recorded to disk or sent anywhere — it is only processed and played straight back to your output device.</string>
 	<key>NSHighResolutionCapable</key>
