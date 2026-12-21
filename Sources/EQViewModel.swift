@@ -48,9 +48,7 @@ final class EQViewModel: ObservableObject {
     @Published var canPinTrack: Bool = false
     @Published var detectionStatus: DetectionStatus = .idle
     @Published var detectionSourceApp: String = ""
-    #if !APP_STORE
     @Published var genreLabelOverride: String? = nil
-    #endif
     @Published var artwork: NSImage?
     @Published var artworkAccent: Color?
 
@@ -61,7 +59,6 @@ final class EQViewModel: ObservableObject {
     // Live spectrum (0...1 per band)
     @Published var spectrum: [Float] = []
 
-    #if !APP_STORE
     // Level 3 Neural Mastering EQ (Track-Locked Solo CED-Mini) + Telemetry
     @Published var mixFixerOn = false
     @Published var mixFixerLoaded = false
@@ -78,15 +75,12 @@ final class EQViewModel: ObservableObject {
     @Published var telemetryGPUThrottles: Int64 = 0
     @Published var telemetryAnomalies: Int = 0
     @Published var telemetryInferences: Int = 0
-    #endif
 
     let presets: [EQPreset] = EQPreset.builtIn
 
     /// Localized display name of the active preset (English default / Turkish selectable).
     var presetDisplayName: String {
-        #if !APP_STORE
         if let genreLabelOverride { return genreLabelOverride }
-        #endif
         return EQPreset.displayName(forName: presetName)
     }
 
@@ -122,11 +116,9 @@ final class EQViewModel: ObservableObject {
     var onToggleLogin: () -> Void = {}
     var onToggleLoudness: () -> Void = {}
     var onSetXM5SealTrim: (Double) -> Void = { _ in }
-    #if !APP_STORE
     var onToggleMixFixer: () -> Void = {}
     var onSetMixFixerStrength: (Double) -> Void = { _ in }
     var onOpenTelemetryLog: () -> Void = {}
-    #endif
     var onSetLanguage: (AppLanguage) -> Void = { _ in }
     var onToggleCurrentOutput: () -> Void = {}
     var onOpenPrivacy: () -> Void = {}

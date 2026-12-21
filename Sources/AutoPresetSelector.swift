@@ -30,13 +30,9 @@ final class AutoPresetSelector {
     /// gating unreadable-browser re-classification behind real track changes (E2E-7 / Report 2 #2).
     var externalBoundaryDetectorActive: Bool = false
 
-    // Spotify OAuth / Web API queue pre-fetch — not in the App Store build (needs a loopback
-    // listener + Keychain, i.e. entitlements that build deliberately doesn't ship). Spotify's
-    // AppleScript path (now-playing + transport) is unaffected and stays in every build.
-    #if !APP_STORE
+    // Spotify OAuth / Web API queue pre-fetch
     let spotifyAuth = SpotifyAuth()
     private lazy var spotifyAPI = SpotifyAPI(auth: spotifyAuth)
-    #endif
 
     private var task: Task<Void, Never>?
     private var lastTrackIdentity: String?
@@ -50,11 +46,9 @@ final class AutoPresetSelector {
     private(set) var lastSourceApp: String?          // "YT Music (Chrome)", "Spotify", "Apple Music" …
     private(set) var lastSourceKind: DetectionSourceKind?
     private(set) var lastStatus: DetectionStatus = .idle
-    #if !APP_STORE
     /// UI-only label used when the local classifier cannot make a trustworthy choice.
     /// The neutral preset remains active instead of presenting a fabricated genre.
     private(set) var lastGenreLabelOverride: String?
-    #endif
 
     /// Drops the memo of what is playing so the next poll resolves it again. Used after a
     /// pin changes, so the new curve lands without waiting for the track to change.
@@ -87,9 +81,7 @@ final class AutoPresetSelector {
     private func markResolved(app: String, artist: String, title: String, kind: DetectionSourceKind?) {
         lastSourceApp = app; lastArtist = artist; lastTitle = title
         lastSourceKind = kind; lastStatus = .playing
-        #if !APP_STORE
         lastGenreLabelOverride = nil
-        #endif
     }
 
     /// Pre-fetched preset for whatever Spotify/YT Music will play after the current track.
@@ -99,21 +91,13 @@ final class AutoPresetSelector {
     private var nextTrackInfo: String?
 
     /// Browser bundles that we'll try to read YouTube Music DOM from.
-    /// App Store build queries only entitled targets (Chrome, Safari) matching entitlements 1:1 (E2E-10).
-    private static let ytMusicBrowsers: [(YouTubeMusicService.BrowserKind, String)] = {
-        var list: [(YouTubeMusicService.BrowserKind, String)] = [
-            (.chrome, "com.google.Chrome"),
-        ]
-        #if !APP_STORE
-        list += [
-            (.arc,   "company.thebrowser.Browser"),
-            (.brave, "com.brave.Browser"),
-            (.edge,  "com.microsoft.edgemac"),
-        ]
-        #endif
-        list.append((.safari, "com.apple.Safari"))
-        return list
-    }()
+    private static let ytMusicBrowsers: [(YouTubeMusicService.BrowserKind, String)] = [
+        (.chrome, "com.google.Chrome"),
+        (.arc,    "company.thebrowser.Browser"),
+        (.brave,  "com.brave.Browser"),
+        (.edge,   "com.microsoft.edgemac"),
+        (.safari, "com.apple.Safari"),
+    ]
 
     var onStatusChange: (() -> Void)?
 
@@ -132,27 +116,20 @@ final class AutoPresetSelector {
         // This is also the FALLBACK ORDER when the chosen source yields no track. Reads that
         // cannot hang come before the browsers' AppleScript reads, which can: a playing
         // native player must not wait behind a browser that is slow to answer.
-        var list: [NowPlayingProvider] = [
+        self.providers = [
             SpotifyProvider(),
             MusicProvider(),
-        ]
-        #if !APP_STORE
-        // A site added to the Dock is its own app with no scripting dictionary; see
-        // SafariWebAppProvider. Accessibility-dependent, so local builds only.
-        list.append(SafariWebAppProvider())
-        // Native Rust YouTube Music client: window title only, same permission.
-        list.append(YTMRsProvider())
-        #endif
-        list.append(ChromeProvider())
-        #if !APP_STORE
-        list += [
+            // A site added to the Dock is its own app with no scripting dictionary; see
+            // SafariWebAppProvider.
+            SafariWebAppProvider(),
+            // Native Rust YouTube Music client: window title only, same permission.
+            YTMRsProvider(),
+            ChromeProvider(),
             ArcProvider(),
             BraveProvider(),
             EdgeProvider(),
+            SafariProvider(),
         ]
-        #endif
-        list.append(SafariProvider())
-        self.providers = list
     }
 
     private func startPolling() {
@@ -186,9 +163,7 @@ final class AutoPresetSelector {
         lastDetection = "—"
         lastArtist = nil; lastTitle = nil; lastSourceApp = nil
         lastSourceKind = nil; lastStatus = .idle
-        #if !APP_STORE
         lastGenreLabelOverride = nil
-        #endif
         onStatusChange?()
     }
 
@@ -207,14 +182,12 @@ final class AutoPresetSelector {
         if let pinned = PinnedPresets.preset(artist: artist, title: title) {
             return (pinned, "[\(L.t("pinned", "sabit")) \u{2605}]")
         }
-        #if !APP_STORE
         if Self.isKnownArabeskArtist(artist) {
             return (.arabesk, "[Arabesk]")
         }
         if Self.isKnownFolkArtist(artist) {
             return (.turkishFolk, "[\(L.t("folk artist", "halk sanatçısı"))]")
         }
-        #endif
         if let g = genreHint, !g.isEmpty, let preset = mapGenreToPreset(g) {
             return (preset, "[\(g)]")
         }
@@ -323,7 +296,6 @@ final class AutoPresetSelector {
         if trustedSourceFailed { return .unavailable }
         if let hit = await genreLookup.lookup(artist: artist, title: title),
            artistNamesRoughlyMatch(hit.matchedArtist, artist) {
-            #if !APP_STORE
             // Apple's storefront taxonomy returns "World"/"Worldwide" for many Turkish
             // releases. That is a broad sales category, not a usable musical genre.
             let normalizedGenre = hit.genre.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -331,7 +303,6 @@ final class AutoPresetSelector {
                 || normalizedGenre == "world music" {
                 return .noData
             }
-            #endif
             if let preset = mapGenreToPreset(hit.genre) {
                 return .resolved(preset, "[\(hit.genre)]")
             }
@@ -339,7 +310,6 @@ final class AutoPresetSelector {
         return .noData
     }
 
-    #if !APP_STORE
     /// Normalizes a Turkish or Azerbaijani name to a bare ASCII-ish key.
     ///
     /// Foundation's diacritic folding handles ş/ç/ğ/ö/ü but NOT the two letters that are
@@ -412,7 +382,6 @@ final class AutoPresetSelector {
         "muslumgurses",
         "orhangencebay",
     ]
-    #endif
 
     /// True when a title carries an unambiguous classical-publishing marker. Classical
     /// uploads are the one case where the title is a better genre source than any catalog:
@@ -497,18 +466,11 @@ final class AutoPresetSelector {
     private var lastUnreadableClassifyAt: Date = .distantPast
     private var unreadableVoiceStreak: Int = 0
 
-    private static let audioClassifiableUnreadableBundles: Set<String> = {
-        var set: Set<String> = [
-            "com.google.Chrome", "com.apple.Safari", "org.mozilla.firefox",
-            "org.videolan.vlc", "io.mpv", "com.apple.QuickTimePlayerX", "com.netflix.Netflix",
-        ]
-        #if !APP_STORE
-        set.formUnion([
-            "company.thebrowser.Browser", "com.brave.Browser", "com.microsoft.edgemac",
-        ])
-        #endif
-        return set
-    }()
+    private static let audioClassifiableUnreadableBundles: Set<String> = [
+        "com.google.Chrome", "com.apple.Safari", "org.mozilla.firefox",
+        "org.videolan.vlc", "io.mpv", "com.apple.QuickTimePlayerX", "com.netflix.Netflix",
+        "company.thebrowser.Browser", "com.brave.Browser", "com.microsoft.edgemac",
+    ]
 
     private func cancelUnreadableClassification() {
         unreadableClassifyTask?.cancel()
@@ -581,9 +543,7 @@ final class AutoPresetSelector {
                     self.unreadableVoiceStreak = 0
                     self.applyIfChanged(r.family.preset)
                 }
-                #if !APP_STORE
                 self.lastGenreLabelOverride = nil
-                #endif
                 self.lastSourceKind = .analyzed
                 self.lastDetection = String(format: "%@ [%@ · %.0f%%] → %@",
                                             self.shortAppName(bundle), r.topStyle,
@@ -594,9 +554,7 @@ final class AutoPresetSelector {
                 if self.audio.activePreset == .voice {
                     self.applyIfChanged(.natural)
                 }
-                #if !APP_STORE
                 self.lastGenreLabelOverride = L.t("Genre uncertain", "Tür belirlenemedi")
-                #endif
                 self.lastSourceKind = .analyzed
                 self.lastDetection = "\(self.shortAppName(bundle)) [analysis uncertain] → \(self.audio.activePreset.name)"
             }
@@ -703,7 +661,6 @@ final class AutoPresetSelector {
             }
             let result = await clf.classify(samples: snap.samples, inputRate: snap.rate, allowVoice: allowVoice)
             guard !Task.isCancelled, self.enabled, self.lastTrackIdentity == identity else { return }
-            #if !APP_STORE
             guard let r = result, r.isReliable else {
                 self.applyIfChanged(.natural)
                 self.lastGenreLabelOverride = L.t("Genre uncertain", "Tür belirlenemedi")
@@ -713,20 +670,8 @@ final class AutoPresetSelector {
                 self.onStatusChange?()
                 return
             }
-            #else
-            guard let r = result, r.isReliable else {
-                self.applyIfChanged(.natural)
-                self.lastDetection = "\(prefix) [no catalog] → \(EQPreset.natural.name)"
-                self.lastSourceKind = .catalog
-                self.scheduleSpeechMonitor(identity: identity, resolvedPreset: .natural)
-                self.onStatusChange?()
-                return
-            }
-            #endif
             self.applyIfChanged(r.family.preset)
-            #if !APP_STORE
             self.lastGenreLabelOverride = nil
-            #endif
             self.lastDetection = String(format: "%@ [%@ · %.0f%%] → %@",
                                         prefix, r.topStyle, Double(r.confidence * 100), r.family.preset.name)
             self.lastSourceKind = .analyzed   // artist/title/app already set when analysis was scheduled
@@ -762,13 +707,10 @@ final class AutoPresetSelector {
             + candidates.map { "\($0.bundle):\($0.priority)" }.joined(separator: ",") + "]"
 
         // Spotify + Web API path — prefer this when available; gives us queue lookahead.
-        // Absent in the App Store build; Spotify falls through to the AppleScript path below.
-        #if !APP_STORE
         if sourceBundle == "com.spotify.client" && spotifyAuth.isConnected {
             await tickSpotifyAPI()
             return
         }
-        #endif
 
         // YouTube Music in a browser → try DOM-scraping path for queue lookahead.
         if let browser = Self.ytMusicBrowsers.first(where: { $0.1 == sourceBundle })?.0 {
@@ -866,9 +808,8 @@ final class AutoPresetSelector {
         }
     }
 
-    // MARK: - Spotify Web API path (with pre-fetch) — non-App-Store builds only
+    // MARK: - Spotify Web API path (with pre-fetch)
 
-    #if !APP_STORE
     private func tickSpotifyAPI() async {
         guard let snapshot = await spotifyAPI.currentlyPlaying(),
               let item = snapshot.item
@@ -964,8 +905,6 @@ final class AutoPresetSelector {
         }
     }
 
-    #endif  // !APP_STORE — end of Spotify Web API pre-fetch path
-
     // MARK: - AppleScript path (reactive)
 
     /// How long one source may take to answer before the loop moves on. Generous next to the
@@ -1037,9 +976,7 @@ final class AutoPresetSelector {
                     cancelUnreadableClassification()
                     unreadableSourceBundle = sourceBundle
                     applyIfChanged(.natural)
-                    #if !APP_STORE
                     lastGenreLabelOverride = nil
-                    #endif
                     lastSourceApp = shortAppName(sourceBundle)
                     lastArtist = nil; lastTitle = nil
                     lastSourceKind = .analyzing
@@ -1091,17 +1028,10 @@ final class AutoPresetSelector {
     }
 
     /// The curve for Turkish art music — arabesk, fantezi and Türk sanat müziği, which
-    /// share a production era, an ensemble and a vocal placement. `.arabesk` exists only in
-    /// the local build, so the store flavor falls back to the generic world curve; naming
-    /// the choice once keeps the two genre mappers from disagreeing, which is how a catalog
-    /// "arabesk" tag ended up on `.acoustic` while the local artist list said `.arabesk`.
-    private static let arabeskPreset: EQPreset = {
-        #if !APP_STORE
-        return .arabesk
-        #else
-        return .world
-        #endif
-    }()
+    /// share a production era, an ensemble and a vocal placement. Naming the choice once
+    /// keeps the two genre mappers from disagreeing, which is how a catalog "arabesk" tag
+    /// ended up on `.acoustic` while the artist list said `.arabesk`.
+    private static let arabeskPreset: EQPreset = .arabesk
 
     /// Returns nil when the string matches no rule. It used to answer `.pop` for anything
     /// unrecognised, which dressed a non-answer up as a confident one — and pop is not a

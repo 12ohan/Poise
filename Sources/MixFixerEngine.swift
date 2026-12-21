@@ -1,4 +1,3 @@
-#if !APP_STORE
 import CoreML
 import Foundation
 
@@ -993,4 +992,3 @@ final class MixFixerEngine {
         }
     }
 }
-#endif

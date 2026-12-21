@@ -1,4 +1,3 @@
-#if !APP_STORE
 import Accelerate
 // @preconcurrency: AVAudioConverter's input block is declared @Sendable in the SDK header,
 // but AVFAudio invokes it synchronously on the calling thread during `convert(to:error:withInputFrom:)`.
@@ -891,4 +890,3 @@ final class MixFixerFeatureExtractor {
         }
     }
 }
-#endif

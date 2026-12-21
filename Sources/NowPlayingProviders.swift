@@ -179,8 +179,6 @@ struct ChromeProvider: NowPlayingProvider {
     }
 }
 
-// Arc, Brave, and Edge lack Apple Events temporary-exception entitlements in the App Store build (E2E-10).
-#if !APP_STORE
 struct ArcProvider: NowPlayingProvider {
     let bundleID = "company.thebrowser.Browser"
     func currentTrack() async -> NowPlayingTrack? {
@@ -204,7 +202,6 @@ struct EdgeProvider: NowPlayingProvider {
         return parseYouTubeTitle(title: title, url: url, sourceBundle: bundleID)
     }
 }
-#endif
 
 struct SafariProvider: NowPlayingProvider {
     let bundleID = "com.apple.Safari"
@@ -293,7 +290,6 @@ private func parseYouTubeTitle(title: String, url: String, sourceBundle: String)
 }
 
 
-#if !APP_STORE
 /// Accessibility is the one permission macOS never asks for on its own — an app has to
 /// request it, and without the request a feature built on it just silently does nothing,
 /// which is indistinguishable from a bug. Asked once per launch, and only by a provider whose
@@ -413,4 +409,3 @@ struct YTMRsProvider: NowPlayingProvider {
         return value(window, kAXTitleAttribute) as? String
     }
 }
-#endif

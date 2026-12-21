@@ -17,11 +17,9 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     private var clickMonitor: Any?
     private let spectrum = SpectrumAnalyzer()
     private var displayTimer: Timer?
-    #if !APP_STORE
     /// Level 3 Neural Mastering EQ (Solo Pure-FP32 CED-Mini + Audio-Driven Track Lock).
     private lazy var mixFixer = MixFixerEngine(audio: audio)
     private var lastMixFixerTrackKey: String = ""
-    #endif
     private var lastCurveKey: String = ""
     private var lastLoadedArtURL: String?
     private var syncPending = false
@@ -33,10 +31,8 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     private let eqEnabledKey      = "Poise.eqEnabled"
     private let loudnessKey       = "Poise.loudnessCompensation"
     private let xm5SealTrimKey    = "Poise.xm5SealTrimDB"
-    #if !APP_STORE
     private let mixFixerEnabledKey  = "Poise.mixFixerEnabled"
     private let mixFixerStrengthKey = "Poise.mixFixerStrength"
-    #endif
 
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -64,7 +60,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         }
         audio.loudnessCompensationEnabled = UserDefaults.standard.object(forKey: loudnessKey) as? Bool ?? true
         audio.setEnabled(UserDefaults.standard.bool(forKey: eqEnabledKey))
-        #if !APP_STORE
         mixFixer.onUpdate = { [weak self] in self?.scheduleSyncVM() }
         mixFixer.onTrackBoundaryDetected = { [weak self] in
             self?.autoSelector.notifyAudioTrackBoundary()
@@ -73,7 +68,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         mixFixer.strength = Float(savedStrength)
         let savedMixFixerOn = UserDefaults.standard.object(forKey: mixFixerEnabledKey) as? Bool ?? true
         mixFixer.enabled = savedMixFixerOn
-        #endif
         vm.freqs = FrequencyResponse.frequencyAxis(points: 160)
         recomputeCurve()
         syncVM(forceCurve: true)
@@ -85,36 +79,14 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     func shutdownForTermination() {
         stopDisplayTimer()
         removeClickMonitor()
-        #if !APP_STORE
         mixFixer.stopForTermination()
-        #endif
         // Always stop audio unconditionally (muted-tap teardown invariant).
         audio.stop()
         if !didFlushForTermination {
             didFlushForTermination = true
-            #if !APP_STORE
             mixFixer.telemetry.flush(synchronous: true)
-            #endif
         }
     }
-
-#if SANDBOX_PROBE
-    /// One-shot diagnostic used only by `./build.sh sandbox-probe`. It never ships in
-    /// development or App Store binaries and leaves the installed app untouched.
-    func runSandboxProbe() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self else { return }
-            self.audio.setEnabled(true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                let result = self.audio.isRunning ? "PASS" : "FAIL"
-                let detail = self.audio.lastError ?? self.audio.bypassReason ?? "none"
-                print("POISE_SANDBOX_PROBE=\(result) detail=\(detail)")
-                self.audio.setEnabled(false)
-                NSApplication.shared.terminate(nil)
-            }
-        }
-    }
-#endif
 
     private func configureButton() {
         guard let button = statusItem.button else { return }
@@ -131,23 +103,17 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         vm.onPrevious      = { [weak self] in self?.transport(.previous) }
         vm.onPlayPause     = { [weak self] in self?.transport(.playPause) }
         vm.onNext          = { [weak self] in self?.transport(.next) }
-        #if !APP_STORE
         vm.onConnectSpotify = { [weak self] in self?.spotifyMenu() }
-        #endif
         vm.onTestAutomation = { [weak self] in self?.testPermissions() }
         vm.onPinTrack = { [weak self] in self?.pinCurrentTrack() }
-        #if !APP_STORE
         vm.onShowDetection = { [weak self] in self?.showDetectionDetail() }
-        #endif
         vm.onTestYTMusic    = { [weak self] in self?.testYouTubeMusic() }
         vm.onToggleLogin    = { [weak self] in self?.toggleLoginItem() }
         vm.onToggleLoudness = { [weak self] in self?.toggleLoudness() }
         vm.onSetXM5SealTrim = { [weak self] val in self?.setXM5SealTrim(val) }
-        #if !APP_STORE
         vm.onToggleMixFixer = { [weak self] in self?.toggleMixFixer() }
         vm.onSetMixFixerStrength = { [weak self] val in self?.setMixFixerStrength(val) }
         vm.onOpenTelemetryLog = { [weak self] in self?.openTelemetryLog() }
-        #endif
         vm.onSetLanguage    = { [weak self] lang in self?.setLanguage(lang) }
         vm.onToggleCurrentOutput = { [weak self] in
             guard let self else { return }
@@ -361,7 +327,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         syncVM()
     }
 
-    #if !APP_STORE
     private func toggleMixFixer() {
         mixFixer.enabled.toggle()
         UserDefaults.standard.set(mixFixer.enabled, forKey: mixFixerEnabledKey)
@@ -384,7 +349,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
             NSWorkspace.shared.open(url.deletingLastPathComponent())
         }
     }
-    #endif
 
     private func toggleLoginItem() {
         do {
@@ -420,20 +384,15 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     }
 
     /// Cache key for the drawn curve. Includes profile, sample rate, seal trim, track LUFS offset,
-    /// loudness state, and (in non-App-Store builds) Mix-Fixer gains.
+    /// loudness state, and Mix-Fixer gains.
     private var curveKey: String {
         let loudness = audio.loudnessState
         let sr = audio.currentSampleRate
         let resolvedGlobal = audio.resolvedPreset.globalGainDB(sampleRate: sr)
-        let mfKey: String
-        #if !APP_STORE
         let mfGainsKey = audio.isMusicPresetActive
             ? audio.mixFixerBands.map { String(format: "%.2f", Double($0.gain)) }.joined(separator: ",")
             : ""
-        mfKey = String(format: "%d:%.3f:%@", audio.mixFixerActive ? 1 : 0, Double(audio.mixFixerHeadroomScale), mfGainsKey)
-        #else
-        mfKey = ""
-        #endif
+        let mfKey = String(format: "%d:%.3f:%@", audio.mixFixerActive ? 1 : 0, Double(audio.mixFixerHeadroomScale), mfGainsKey)
         let lowGainDB: Double = loudness?.lowGainDB ?? 0.0
         let highGainDB: Double = loudness?.highGainDB ?? 0.0
         return "\(audio.activePreset.name)|\(audio.activeProfile)|\(Int(sr.rounded()))|\(mfKey)|"
@@ -482,9 +441,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
             vm.canPinTrack = false
             vm.pinnedPresetName = nil
         }
-        #if !APP_STORE
         vm.genreLabelOverride = autoSelector.enabled ? autoSelector.lastGenreLabelOverride : nil
-        #endif
         vm.presetName = audio.activePreset.name
         vm.outputName = audio.outputDeviceName
         vm.canOptInCurrentOutput = audio.currentOutputSupportsOptIn
@@ -492,9 +449,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         vm.usingSpeakerProfile = audio.isRunning && audio.activeProfile == .desktopSpeakers
         let panelVisible = (panel?.isVisible == true)
         if panelVisible || forceCurve {
-            #if !APP_STORE
             vm.spotifyConnected = autoSelector.spotifyAuth.isConnected
-            #endif
             vm.loginEnabled = (loginItem.status == .enabled)
         }
         vm.loudnessOn = audio.loudnessCompensationEnabled
@@ -505,7 +460,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         vm.xm5SealTrimDB = Double(audio.xm5SealTrimDB)
         vm.canAdjustXM5SealTrim = (audio.activeProfile == .chuII)
 
-        #if !APP_STORE
         autoSelector.externalBoundaryDetectorActive = mixFixer.enabled && mixFixer.isLoaded && audio.isRunning
         mixFixer.syncPresetEligibility(notify: false)
         if autoSelector.lastStatus == .playing {
@@ -531,7 +485,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         vm.telemetryGPUThrottles = tSnap.totalGPUThrottles
         vm.telemetryAnomalies = tSnap.anomalyCount
         vm.telemetryInferences = tSnap.inferenceCount
-        #endif
 
         // Skip expensive curve recomputation while popover is hidden; showPanel() passes forceCurve: true.
         if (forceCurve || panelVisible) && (lastCurveKey != curveKey || vm.responseDB.isEmpty) {
@@ -571,19 +524,15 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     // MARK: Diagnostics / Spotify
 
     private func testPermissions() {
-        var apps: [(String, String)] = [
+        let apps: [(String, String)] = [
             ("Spotify",     #"tell application id "com.spotify.client" to if it is running then return name of current track"#),
             ("Apple Music", #"tell application id "com.apple.Music"    to if it is running then return name of current track"#),
             ("Chrome",      #"tell application id "com.google.Chrome"  to if it is running then if (count of windows) > 0 then return URL of active tab of front window"#),
             ("Safari",      #"tell application "Safari"                to if it is running then if (count of windows) > 0 then return URL of current tab of front window"#),
-        ]
-        #if !APP_STORE
-        apps += [
             ("Arc",         #"tell application id "company.thebrowser.Browser" to if it is running then if (count of windows) > 0 then return URL of active tab of front window"#),
             ("Brave",       #"tell application id "com.brave.Browser"  to if it is running then if (count of windows) > 0 then return URL of active tab of front window"#),
             ("Edge",        #"tell application id "com.microsoft.edgemac" to if it is running then if (count of windows) > 0 then return URL of active tab of front window"#),
         ]
-        #endif
         Task { @MainActor in
             let loc = Loc.shared
             var report = loc.t("Each line is a source. ✓ = allowed, ⚠ = not allowed, • = closed/absent\n\n",
@@ -610,7 +559,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         }
     }
 
-    #if !APP_STORE
     private func showDetectionDetail() {
         let loc = Loc.shared
         let alert = NSAlert()
@@ -632,7 +580,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
             """)
         alert.runModal()
     }
-    #endif
 
     private func pinCurrentTrack() {
         guard let artist = autoSelector.lastArtist, let title = autoSelector.lastTitle else { return }
@@ -673,11 +620,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
             let loc = Loc.shared
             var report = loc.t("Each line is a browser. ✓ = reading, ⚠ = setting missing\n\n",
                                "Her satır bir tarayıcı. ✓ = okuyor, ⚠ = ayar eksik\n\n")
-            var browsers: [YouTubeMusicService.BrowserKind] = [.chrome]
-            #if !APP_STORE
-            browsers += [.arc, .brave, .edge]
-            #endif
-            browsers.append(.safari)
+            let browsers: [YouTubeMusicService.BrowserKind] = [.chrome, .arc, .brave, .edge, .safari]
             for browser in browsers {
                 report += "\(browser.appName): \(await YouTubeMusicService.diagnose(browser: browser))\n"
             }
@@ -691,9 +634,8 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         }
     }
 
-    // MARK: Spotify OAuth connect flow — non-App-Store builds only
+    // MARK: Spotify OAuth connect flow
 
-    #if !APP_STORE
     private func spotifyMenu() {
         let auth = autoSelector.spotifyAuth
         if auth.isConnected {
@@ -764,5 +706,4 @@ final class StatusBarController: NSObject, NSWindowDelegate {
             }
         }
     }
-    #endif  // !APP_STORE
 }

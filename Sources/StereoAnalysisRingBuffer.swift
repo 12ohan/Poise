@@ -1,4 +1,3 @@
-#if !APP_STORE
 import Foundation
 import Synchronization
 
@@ -155,4 +154,3 @@ final class StereoAnalysisRingBuffer: @unchecked Sendable {
         return nil
     }
 }
-#endif

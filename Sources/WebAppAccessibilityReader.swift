@@ -1,4 +1,3 @@
-#if !APP_STORE
 import AppKit
 import ApplicationServices
 
@@ -110,4 +109,3 @@ enum WebAppAccessibilityReader {
         return AXUIElementCopyAttributeValue(el, name as CFString, &value) == .success ? value : nil
     }
 }
-#endif

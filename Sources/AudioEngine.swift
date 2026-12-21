@@ -15,9 +15,7 @@ import Synchronization
 private struct RTCallbackContext {
     let ringStorage: UnsafeMutablePointer<AudioRingBuffer.Storage>
     let analysisStorage: UnsafeMutablePointer<AnalysisRingBuffer.Storage>
-    #if !APP_STORE
     let stereoStorage: UnsafeMutablePointer<StereoAnalysisRingBuffer.Storage>
-    #endif
     let scratch: UnsafeMutablePointer<Float>
     let scratchCapacity: Int
     let analysisMono: UnsafeMutablePointer<Float>
@@ -83,14 +81,12 @@ private func poiseIOProc(
                     let ch = max(ctx.pointee.channelCount, 1)
                     let totalFrames = count / ch
                     if totalFrames > 0 {
-                        #if !APP_STORE
                         StereoAnalysisRingBuffer.rtWriteInterleaved(
                             storage: ctx.pointee.stereoStorage,
                             interleaved: fp,
                             frames: totalFrames,
                             channels: ch
                         )
-                        #endif
 
                         let mono = ctx.pointee.analysisMono
                         let monoCap = ctx.pointee.analysisMonoCapacity
@@ -206,9 +202,7 @@ private final class AudioResourceHolder: @unchecked Sendable {
     var rtContext: UnsafeMutablePointer<RTCallbackContext>?
     var ringBuffer: AudioRingBuffer?
     var analysisRing: AnalysisRingBuffer?
-    #if !APP_STORE
     var stereoAnalysisRing: StereoAnalysisRingBuffer?
-    #endif
 
     // Notification & CoreAudio listener registrations cleaned up on teardown / deinit
     var configChangeObserver: NSObjectProtocol?
@@ -274,9 +268,7 @@ private final class AudioResourceHolder: @unchecked Sendable {
 
         ringBuffer = nil
         analysisRing = nil
-        #if !APP_STORE
         stereoAnalysisRing = nil
-        #endif
 
         if aggregateDeviceID != kAudioObjectUnknown {
             let status = AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
@@ -346,36 +338,26 @@ private final class AudioResourceHolder: @unchecked Sendable {
 @available(macOS 14.2, *)
 @MainActor
 final class AudioEngine {
-    #if !APP_STORE
     static let maxBands = 24
-    #else
-    static let maxBands = 16
-    #endif
 
     // Permanent fixed-slot layout (zero slot permutation, zero band.bypass clicks):
     //   0..9   Hardware baseline (10 XM5 or 6 desktop + 4 idle)
     //   10..13 Genre delta (0..3) or .voice (4)
-    //   14..21 Mix-Fixer fixed 8 mastering bands (!APP_STORE only)
-    //   22..23 (or 14..15 in APP_STORE) LoudnessCompensation fixed 2 shelves (200 Hz LS, 8000 Hz HS)
+    //   14..21 Mix-Fixer fixed 8 mastering bands
+    //   22..23 LoudnessCompensation fixed 2 shelves (200 Hz LS, 8000 Hz HS)
     private static let baselineSlotStart = 0
     private static let baselineSlotCount = 10
     private static let genreSlotStart = 10
     private static let genreSlotCount = 4
-    #if !APP_STORE
     private static let mixFixerSlotStart = 14
     private static let mixFixerSlotCount = 8
     private static let loudnessLowSlot = 22
     private static let loudnessHighSlot = 23
-    #else
-    private static let loudnessLowSlot = 14
-    private static let loudnessHighSlot = 15
-    #endif
 
     private static let maxRTFrames = 8192
     static let postLimiterCeilingDB: Double = -1.0
     private static let postLimiterCeilingLinear: Float = Float(pow(10.0, postLimiterCeilingDB / 20.0))
 
-    #if !APP_STORE
     /// Fixed 8 Mix-Fixer band geometries (frequencies, types, exact constant-Q bandwidths).
     private static let mixFixerSlotSpecs: [(freq: Float, type: EQBand.FilterType, bw: Float)] = [
         (50.0,    .lowShelf,   1.899969),
@@ -399,7 +381,6 @@ final class AudioEngine {
             EQBand(frequency: spec.freq, gain: peakDB, bandwidth: spec.bw, filterType: spec.type)
         }
     }
-    #endif
 
     private(set) var isRunning = false
     private(set) var outputDeviceName: String = "—"
@@ -488,7 +469,6 @@ final class AudioEngine {
         }
     }
 
-    #if !APP_STORE
     /// Set by `MixFixerEngine` while Mix-Fixer is active and unpaused on music with strength > 0.
     /// Holds a static strength-scaled (`+3.5 * mixFixerHeadroomScale dB`) headroom budget so live
     /// Mix-Fixer updates cause 0.000 dB `globalGain` pumping without charging a tax at 0% strength.
@@ -525,7 +505,6 @@ final class AudioEngine {
             onStateChange?()
         }
     }
-    #endif
 
     var onStateChange: (() -> Void)?
 
@@ -555,7 +534,6 @@ final class AudioEngine {
         return (samples, analysisSampleRate)
     }
 
-    #if !APP_STORE
     /// Sendable ring handle so Mix-Fixer can snapshot stereo audio directly on its worker queue.
     var stereoAnalysisRingHandle: (ring: StereoAnalysisRingBuffer, sampleRate: Double)? {
         guard isRunning, let ring = resources.stereoAnalysisRing else { return nil }
@@ -569,9 +547,7 @@ final class AudioEngine {
         guard let (l, r) = ring.snapshotLast(frames: n) else { return nil }
         return (l, r, analysisSampleRate)
     }
-    #endif
 
-    #if !APP_STORE
     /// Live 8-band neural Mix-Fixer delta folded in alongside the device baseline & preset.
     var mixFixerBands: [EQBand] = [] {
         didSet {
@@ -602,7 +578,6 @@ final class AudioEngine {
         defer { suppressMixFixerNotify = false }
         mixFixerBands = bands
     }
-    #endif
 
     /// True when the active preset represents music (carries the transducer baseline).
     /// Standalone presets (`.flat`, `.voice`) are non-music and receive neither Mix-Fixer
@@ -714,9 +689,7 @@ final class AudioEngine {
         let loudness: LoudnessCompensation.Result?
         let baselineBands: [EQBand]
         let genreBands: [EQBand]
-        #if !APP_STORE
         let mixFixerGains: [Float]
-        #endif
         let loudnessLowGain: Float
         let loudnessHighGain: Float
         let globalGainDB: Float
@@ -769,7 +742,6 @@ final class AudioEngine {
         // 2. Genre delta or standalone preset bands (slots 10..13).
         let genreBands = Array(activePreset.bands.prefix(Self.genreSlotCount))
 
-        #if !APP_STORE
         // 3. Mix-Fixer gains (slots 14..21) — music presets only.
         var mfGains = [Float](repeating: 0, count: Self.mixFixerSlotCount)
         let activeMixFixerBands: [EQBand]
@@ -805,9 +777,6 @@ final class AudioEngine {
         let extraHeadroomBands: [EQBand] = holdMixFixerHeadroom
             ? Self.worstCaseMixFixerBands(scale: headroomScale)
             : []
-        #else
-        let extraHeadroomBands: [EQBand] = []
-        #endif
 
         // 4. Static preset WITHOUT dynamic Mix-Fixer bands — feeds LoudnessCompensation with the
         //    constant `extraHeadroomBands` reserve so SPL estimation matches live `globalGain`
@@ -847,7 +816,6 @@ final class AudioEngine {
             activeLoudnessBands = []
         }
 
-        #if !APP_STORE
         // 6. Static headroom calculation matching `LoudnessCompensation`'s `extraHeadroomBands` 1:1.
         let headroomBands = baselineBands + genreBands + activeLoudnessBands + extraHeadroomBands
         let globalGain = EQPreset.preampOffsetDB(forBands: headroomBands, sampleRate: sr) + activePreset.makeupGainDB
@@ -874,31 +842,6 @@ final class AudioEngine {
             globalGainDB: globalGain,
             isEffectivelyFlat: isEffectivelyFlat
         )
-        #else
-        let headroomBands = baselineBands + genreBands + activeLoudnessBands
-        let globalGain = EQPreset.preampOffsetDB(forBands: headroomBands, sampleRate: sr) + activePreset.makeupGainDB
-
-        var combined = activePreset
-        combined.bands = baselineBands + genreBands + activeLoudnessBands
-        combined.usesDeviceBaseline = false
-        combined.globalGainOverrideDB = globalGain
-
-        var syncedLoudness = loudResult
-        syncedLoudness?.preset = combined
-
-        let isEffectivelyFlat = combined.isFlat
-
-        return ResolvedState(
-            preset: combined,
-            loudness: syncedLoudness,
-            baselineBands: baselineBands,
-            genreBands: genreBands,
-            loudnessLowGain: loudnessLow,
-            loudnessHighGain: loudnessHigh,
-            globalGainDB: globalGain,
-            isEffectivelyFlat: isEffectivelyFlat
-        )
-        #endif
     }
 
     var currentOutputSupportsOptIn: Bool {
@@ -1050,10 +993,8 @@ final class AudioEngine {
             let analysis = AnalysisRingBuffer(capacity: Int(usedRate * 6.0))
             resources.ringBuffer = ring
             resources.analysisRing = analysis
-            #if !APP_STORE
             let stereo = StereoAnalysisRingBuffer(capacityFrames: Int(usedRate * 5.0))
             resources.stereoAnalysisRing = stereo
-            #endif
 
             let scratchCap = Self.maxRTFrames * channels
             let scratchPtr = UnsafeMutablePointer<Float>.allocate(capacity: scratchCap)
@@ -1067,7 +1008,6 @@ final class AudioEngine {
             heartbeatPtr.initialize(to: Atomic<UInt64>(0))
 
             let ctxPtr = UnsafeMutablePointer<RTCallbackContext>.allocate(capacity: 1)
-            #if !APP_STORE
             ctxPtr.initialize(to: RTCallbackContext(
                 ringStorage: ring.rawStorage,
                 analysisStorage: analysis.rawStorage,
@@ -1080,19 +1020,6 @@ final class AudioEngine {
                 tapBufferIndex: tapBufferIndex,
                 renderHeartbeat: heartbeatPtr
             ))
-            #else
-            ctxPtr.initialize(to: RTCallbackContext(
-                ringStorage: ring.rawStorage,
-                analysisStorage: analysis.rawStorage,
-                scratch: scratchPtr,
-                scratchCapacity: scratchCap,
-                analysisMono: monoPtr,
-                analysisMonoCapacity: monoCap,
-                channelCount: channels,
-                tapBufferIndex: tapBufferIndex,
-                renderHeartbeat: heartbeatPtr
-            ))
-            #endif
             resources.rtContext = ctxPtr
 
             // 7. Build AVAudioEngine graph: source -> eq(24 fixed slots) -> limiter -> -1 dB ceiling -> outputNode
@@ -1381,7 +1308,6 @@ final class AudioEngine {
             nb.bypass = false
         }
 
-        #if !APP_STORE
         // Slots 14..21: permanently pinned 8 Mix-Fixer mastering bands.
         for i in 0..<Self.mixFixerSlotCount where (Self.mixFixerSlotStart + i) < count {
             let spec = Self.mixFixerSlotSpecs[i]
@@ -1394,7 +1320,6 @@ final class AudioEngine {
             nb.gain = 0
             nb.bypass = false
         }
-        #endif
 
         // Slots 22..23: permanently pinned 2 LoudnessCompensation shelves.
         let shelfBW = EQPreset.constantQBandwidth(forQ: Float(1.0 / 2.0.squareRoot()))
@@ -1476,7 +1401,6 @@ final class AudioEngine {
             if nb.bypass { nb.bypass = false }
         }
 
-        #if !APP_STORE
         // 3. Mix-Fixer fixed 8 bands (slots 14..21) — ONLY gain mutates; bypass stays false!
         for i in 0..<Self.mixFixerSlotCount where (Self.mixFixerSlotStart + i) < count {
             let nb = node.bands[Self.mixFixerSlotStart + i]
@@ -1484,7 +1408,6 @@ final class AudioEngine {
             if abs(nb.gain - g) > 1e-5 { nb.gain = g }
             if nb.bypass { nb.bypass = false }
         }
-        #endif
 
         // 4. LoudnessCompensation fixed 2 shelves (slots 22..23) — ONLY gain mutates; bypass stays false!
         if Self.loudnessLowSlot < count {

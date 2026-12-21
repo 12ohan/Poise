@@ -5,9 +5,7 @@ import Foundation
 /// behind to examine: by the time anyone looks, the state is fine again.
 ///
 /// Only bundle identifiers and statuses are written — never a track title or an artist.
-/// Local build only; the App Store flavour keeps no such file.
 enum DetectionLog {
-    #if !APP_STORE
     static let fileURL: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Poise", isDirectory: true)
@@ -44,7 +42,4 @@ enum DetectionLog {
         let kept = tail.drop(while: { $0 != "\n" }).dropFirst()
         try? String(kept).write(to: fileURL, atomically: true, encoding: .utf8)
     }
-    #else
-    static func note(_ line: String) {}
-    #endif
 }

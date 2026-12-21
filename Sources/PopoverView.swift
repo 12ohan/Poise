@@ -160,9 +160,7 @@ struct PopoverView: View {
             nowPlaying
             curvePanel
             autoToggle
-            #if !APP_STORE
             mixFixerPanel
-            #endif
             chips
             footer
             if showSettings { settingsPanel }
@@ -466,19 +464,11 @@ struct PopoverView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Spacer(minLength: 8)
-#if APP_STORE_SCREENSHOTS
-            ZStack(alignment: vm.autoOn ? .trailing : .leading) {
-                Capsule().fill(vm.autoOn ? accent : .white.opacity(0.18))
-                Circle().fill(.white).padding(2).shadow(color: .black.opacity(0.25), radius: 2, y: 1)
-            }
-            .frame(width: 38, height: 22)
-#else
             Toggle("", isOn: Binding(get: { vm.autoOn }, set: { _ in vm.onToggleAuto() }))
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .tint(accent)
                 .scaleEffect(0.85)
-#endif
         }
         .padding(.horizontal, 11).padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.black.opacity(0.10)))
@@ -515,7 +505,6 @@ struct PopoverView: View {
 
     // MARK: Level 3 Neural Mix-Fixer ANE panel
 
-    #if !APP_STORE
     private var mixFixerPanel: some View {
         VStack(spacing: 8) {
             HStack(spacing: 11) {
@@ -670,7 +659,6 @@ struct PopoverView: View {
         }
         return String(format: "CED-Mini · %@ · %+.1f / %+.1f dB", stateLabel, hi, lo)
     }
-    #endif
 
     // MARK: Preset chips (glass capsules)
 
@@ -711,11 +699,9 @@ struct PopoverView: View {
             Text(vm.outputName).font(.system(size: 9.5, weight: .medium)).foregroundStyle(.white.opacity(0.48))
                 .lineLimit(1).truncationMode(.tail)
             Spacer(minLength: 8)
-            #if !APP_STORE
             Image(systemName: vm.spotifyConnected ? "link.circle.fill" : "link.circle")
                 .font(.system(size: 11))
                 .foregroundStyle(vm.spotifyConnected ? Color(hex: 0x1DB954) : .white.opacity(0.28))
-            #endif
             Button { withAnimation(.smooth(duration: 0.25)) { showSettings.toggle() } } label: {
                 Image(systemName: showSettings ? "chevron.down" : "gearshape.fill")
                     .font(.system(size: 12))
@@ -743,18 +729,13 @@ struct PopoverView: View {
                 currentOutputRow
             }
             Divider().overlay(.white.opacity(0.1)).padding(.vertical, 2)
-            // Spotify OAuth pre-fetch is not part of the App Store build, so its row is hidden
-            // there. Spotify itself still works via AppleScript (now-playing + transport).
-            #if !APP_STORE
             settingsRow(icon: vm.spotifyConnected ? "checkmark.seal.fill" : "music.note.list",
                         title: vm.spotifyConnected ? loc.t("Spotify Connected (pre-fetch)", "Spotify Bağlı (pre-fetch)")
                                                    : loc.t("Connect with Spotify…", "Spotify ile Bağlan…"),
                         tint: vm.spotifyConnected ? Color(hex: 0x1DB954) : .white,
                         action: vm.onConnectSpotify)
-            #endif
             settingsRow(icon: "lock.shield", title: loc.t("Test automation permissions", "Otomasyon izinlerini test et"), action: vm.onTestAutomation)
             settingsRow(icon: "play.rectangle", title: loc.t("Test YT Music access", "YT Music erişimini test et"), action: vm.onTestYTMusic)
-            #if !APP_STORE
             settingsRow(icon: "questionmark.circle",
                         title: loc.t("Why this genre?", "Bu tür neden seçildi?"),
                         action: vm.onShowDetection)
@@ -765,7 +746,6 @@ struct PopoverView: View {
                         ),
                         tint: vm.telemetryAnomalies > 0 ? Color(hex: 0xFFB02E) : .white,
                         action: vm.onOpenTelemetryLog)
-            #endif
             if vm.canPinTrack {
                 settingsRow(icon: vm.pinnedPresetName == nil ? "pin" : "pin.fill",
                             title: vm.pinnedPresetName.map {

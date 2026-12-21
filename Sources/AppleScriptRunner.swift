@@ -14,10 +14,8 @@ enum AppleScriptResult: Sendable {
 /// with bounded in-flight depth (`maxInFlight = 2`) so a hung browser NEVER stalls Spotify,
 /// Apple Music, or other apps (RT-7).
 ///
-/// In non-App-Store builds, executes via `/usr/bin/osascript` child `Process` so timeouts or
-/// `boundedRead` cancellations cleanly call `proc.terminate()`. In App Store sandboxed builds,
-/// executes in-process via `NSAppleScript` on per-target isolated queues so App Sandbox Apple
-/// Event entitlements remain intact.
+/// Executes via `/usr/bin/osascript` child `Process` so timeouts or
+/// `boundedRead` cancellations cleanly call `proc.terminate()`.
 enum AppleScriptRunner {
     private static let defaultTimeout: TimeInterval = 4.0
     private static let maxInFlightPerTarget = 2
@@ -97,7 +95,6 @@ enum AppleScriptRunner {
             return .otherError(-1712, "Target queue busy (\(key))")
         }
 
-        #if !APP_STORE
         let handle = ProcessHandle()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<AppleScriptResult, Never>) in
@@ -110,17 +107,8 @@ enum AppleScriptRunner {
         } onCancel: {
             handle.terminate()
         }
-        #else
-        return await withCheckedContinuation { (cont: CheckedContinuation<AppleScriptResult, Never>) in
-            lane.queue.async {
-                defer { lane.releaseSlot() }
-                cont.resume(returning: runViaNSAppleScript(source: source))
-            }
-        }
-        #endif
     }
 
-    #if !APP_STORE
     private final class ProcessHandle: @unchecked Sendable {
         private let lock = NSLock()
         private var proc: Process?
@@ -261,21 +249,4 @@ enum AppleScriptRunner {
         }
         return .otherError(code, msg)
     }
-    #else
-    private static func runViaNSAppleScript(source: String) -> AppleScriptResult {
-        guard let script = NSAppleScript(source: source) else {
-            return .otherError(-1, "NSAppleScript init failed")
-        }
-        var errorDict: NSDictionary?
-        let descriptor = script.executeAndReturnError(&errorDict)
-        if let err = errorDict {
-            let code = (err[NSAppleScript.errorNumber] as? Int) ?? -1
-            let msg  = (err[NSAppleScript.errorMessage] as? String) ?? ""
-            if code == -1743 { return .permissionDenied }
-            if code == -1728 || msg.lowercased().contains("isn't running") { return .appNotRunning }
-            return .otherError(code, msg)
-        }
-        return .success(descriptor.stringValue ?? "")
-    }
-    #endif
 }

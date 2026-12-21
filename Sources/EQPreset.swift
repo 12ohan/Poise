@@ -327,7 +327,6 @@ extension EQPreset {
     // MARK: Acoustic / Classical
 
     static let acoustic = chu("Akustik / Folk / Country", .acoustic)
-    #if !APP_STORE
     /// Local-build profile for Turkish arabesk, fantezi and Türk sanat müziği.
     ///
     /// The only genre delta in this file that is MEASURED rather than judged. Source: the
@@ -372,7 +371,6 @@ extension EQPreset {
         pk(150,  +1.5, q: 0.9),   // body, where the deficit is real AND there is content
         pk(2000, -1.5, q: 1.6),   // measured presence excess, stacked on Harman's own lift
     ])
-    #endif
     static let jazz     = chu("Jazz", .acoustic)
 
     static let classical = chu("Klasik / Orkestral", .acoustic, delta: [

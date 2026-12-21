@@ -1,4 +1,3 @@
-#if !APP_STORE
 import CoreML
 import Darwin
 import Foundation
@@ -473,4 +472,3 @@ final class ANETelemetryLogger: @unchecked Sendable {
         }
     }
 }
-#endif

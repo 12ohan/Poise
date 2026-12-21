@@ -5,25 +5,21 @@ import Accelerate
 // this states that rather than silencing a real race.
 @preconcurrency import AVFoundation
 import CoreMedia
-#if !APP_STORE
 import CoreML
-#endif
 import Foundation
 import SoundAnalysis
 
-/// Runs Apple's built-in SoundAnalysis speech-vs-music gate (all builds, zero bundled weights)
-/// and, in non-App-Store builds, the Discogs-EffNet CoreML model to classify music style
+/// Runs Apple's built-in SoundAnalysis speech-vs-music gate (zero bundled weights)
+/// and the Discogs-EffNet CoreML model to classify music style
 /// when catalog lookup (Spotify/iTunes) fails or returns a low-confidence match.
 ///
 /// An actor, not a class, so overlapping classifications never race on shared `FFTSetup`.
 @available(macOS 14.2, *)
 actor GenreClassifier {
-    #if !APP_STORE
     private let model: MLModel?
     private let mel: MelSpectrogram?
     private let styles: [String]            // 400 labels, "Parent---Style"
     private let families: [PresetFamily]    // precomputed family per style index
-    #endif
 
     /// Minimum RMS required before running SoundAnalysis or Discogs-EffNet (E2E-5).
     static let silenceRMSThreshold: Double = 0.0025
@@ -116,9 +112,8 @@ actor GenreClassifier {
     }
 
     /// Initializes the classifier. Always succeeds so SoundAnalysis speech/music detection
-    /// remains active even in `APP_STORE` builds where `DiscogsEffNet.mlmodelc` is absent (E2E-6).
+    /// remains active even when `DiscogsEffNet.mlmodelc` is absent (E2E-6).
     init?(resourceDir: URL?) {
-        #if !APP_STORE
         if let resourceDir {
             let modelURL = resourceDir.appendingPathComponent("DiscogsEffNet.mlmodelc")
             let config = MLModelConfiguration()
@@ -159,7 +154,6 @@ actor GenreClassifier {
         self.mel = nil
         self.styles = []
         self.families = []
-        #endif
     }
 
     /// Fast mono RMS via vDSP.
@@ -232,7 +226,6 @@ actor GenreClassifier {
             }
         }
 
-        #if !APP_STORE
         guard let model, let mel, styles.count == 400 else { return nil }
 
         guard let audio16k = Self.resampleTo16k(samples, inputRate: inputRate) else { return nil }
@@ -307,12 +300,8 @@ actor GenreClassifier {
         }
         return Result(family: chosenFamily, confidence: confidence,
                       topStyle: styles[topIdx], isReliable: isReliable)
-        #else
-        return nil
-        #endif
     }
 
-    #if !APP_STORE
     private func runModel(model: MLModel, patch: [Float]) -> [Float]? {
         guard let arr = try? MLMultiArray(shape: [1, 128, 96], dataType: .float32) else { return nil }
         let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: patch.count)
@@ -336,7 +325,6 @@ actor GenreClassifier {
         }
         return result
     }
-    #endif
 
     /// High-quality resample to 16kHz mono via AVAudioConverter.
     static func resampleTo16k(_ samples: [Float], inputRate: Double) -> [Float]? {

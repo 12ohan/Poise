@@ -6,3 +6,8 @@
 # Slice 1: Dead leaves
 AdaptiveCorrection
 SpectrumMeasurement
+
+# Slice 2: App Store & probe flavors
+APP_STORE
+SANDBOX_PROBE
+AppStoreScreenshotRenderer
