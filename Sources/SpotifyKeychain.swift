@@ -44,10 +44,4 @@ enum SpotifyKeychain {
         guard status == errSecSuccess, let data = result as? Data else { return nil }
         return String(data: data, encoding: .utf8)
     }
-
-    static func clearAll() {
-        for a in [Account.clientID, .accessToken, .refreshToken, .expiresAt] {
-            set(nil, for: a)
-        }
-    }
 }

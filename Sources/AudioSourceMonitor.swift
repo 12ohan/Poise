@@ -37,24 +37,6 @@ enum AudioSourceMonitor {
         return candidates.filter { seen.insert($0.bundle).inserted }
     }
 
-    /// Returns the names of all currently-audio-producing apps for diagnostics.
-    static func diagnosticReport() -> [String] {
-        let pids = activeAudioOutputPIDs()
-        if pids.isEmpty { return ["(no audio sources found — Core Audio process list is empty)"] }
-        var lines: [String] = []
-        for pid in pids {
-            var info = "PID \(pid)"
-            if let app = NSRunningApplication(processIdentifier: pid) {
-                info += " — \(app.localizedName ?? "?") (\(app.bundleIdentifier ?? "no bundle"))"
-            }
-            if let resolved = resolveUserFacingBundleID(startingAt: pid), resolved != NSRunningApplication(processIdentifier: pid)?.bundleIdentifier {
-                info += " → ancestor: \(resolved)"
-            }
-            lines.append(info)
-        }
-        return lines
-    }
-
     /// Walks up the parent process chain looking for the first ancestor that
     /// `NSRunningApplication` recognises (i.e. has a `bundleIdentifier`).
     /// Caps the search at 6 hops to avoid edge-case loops.
@@ -85,8 +67,8 @@ enum AudioSourceMonitor {
     /// Attributes a WebKit content/GPU process to the browser it is rendering for.
     ///
     /// Identified by executable path rather than by asking the system who is responsible for
-    /// the process: the API that answers that question directly is private, and this binary
-    /// also ships on the App Store. WebKit's own frameworks host the process, so the path is
+    /// the process: the API that answers that question directly is private. WebKit's own
+    /// frameworks host the process, so the path is
     /// the same whichever app is driving it — which is why this only claims the process when
     /// exactly one WebKit browser is actually running. With Safari open it is Safari; with
     /// none open the process is not attributed at all rather than guessed at.
@@ -103,7 +85,7 @@ enum AudioSourceMonitor {
         return running.count == 1 ? running[0] : nil
     }
 
-    /// `proc_pidpath` — public libproc, so it is safe in a sandboxed App Store build.
+    /// Resolves the executable path of `pid` via public libproc `proc_pidpath`.
     private static func executablePath(of pid: pid_t) -> String? {
         var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         let n = proc_pidpath(pid, &buf, UInt32(MAXPATHLEN))
@@ -129,11 +111,6 @@ enum AudioSourceMonitor {
         switch bundle {
         case "com.spotify.client":                     return 100
         case "com.apple.Music":                        return 95
-        // A dedicated music player, like the two above. It used to fall into "unknown" (10),
-        // below every browser, and a browser holds its audio device for several seconds after
-        // a video is paused (measured: ~8 s) — so a paused YouTube tab outranked the player
-        // that was actually playing.
-        case "io.github.grapedjuice.ytm-rs":           return 90
         case "com.google.Chrome",
              "company.thebrowser.Browser",        // Arc
              "com.brave.Browser",

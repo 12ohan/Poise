@@ -3,7 +3,7 @@ import Foundation
 /// Resolves a (artist, title) pair to a music genre via Apple's free iTunes Search API.
 /// Returns the matched artist/track too, so callers can verify the hit actually
 /// corresponds to the playing track (iTunes confidently returns wrong matches for
-/// ambiguous names — e.g. "no.1 / Kendine İyi Bak" → "Ahmet Kaya"). Cached per session.
+/// ambiguous names — e.g. a short alias matching an unrelated artist). Cached per session.
 actor GenreLookupService {
     struct Hit {
         let genre: String
@@ -28,8 +28,8 @@ actor GenreLookupService {
             URLQueryItem(name: "term", value: term),
             URLQueryItem(name: "entity", value: "song"),
             // Ask for several results rather than one: iTunes often puts a cover, remix or
-            // "feat." version first (searching "Kıvırcık Ali Gül Tükendi" can return
-            // "Kenan Ayık – Gül Tükendi (feat. Kıvırcık Ali)" ahead of the original). With
+            // "feat." version first (searching "Artist A Song Title" can return
+            // "Artist B – Song Title (feat. Artist A)" ahead of the original). With
             // only one result the caller's artist check rejects it and the whole lookup
             // fails; with a few we can pick the entry that actually matches the artist.
             URLQueryItem(name: "limit", value: "5"),
@@ -99,7 +99,7 @@ actor GenreLookupService {
 ///   • `wanted` is the shorter one — a short form of a fuller catalog name ("Chopin" vs
 ///     "Fryderyk Chopin", "Beatles" vs "The Beatles") → prefix OR suffix.
 ///   • `candidate` is the shorter one — a real name with trailing noise in what's playing
-///     ("Sezen Aksu" vs "Sezen Aksu feat. X") → it must be a whole-token prefix, and a
+///     ("Daft Punk" vs "Daft Punk feat. X") → it must be a whole-token prefix, and a
 ///     SINGLE-token one must additionally be followed by a collaboration word. One token is
 ///     weak evidence because plenty of acts are named after an ordinary word: MusicBrainz's
 ///     Dutch trio "Timeless" was answering for the artist "Timeless Serenade", and only
@@ -116,7 +116,7 @@ func artistNamesRoughlyMatch(_ candidate: String, _ wanted: String) -> Bool {
     guard !na.isEmpty, !nb.isEmpty else { return false }
     if na == nb { return true }
     // Require the shorter to be at least 4 chars to avoid trivial prefix false-positives
-    // ("no1" in "no1xyz").
+    // ("air" in "airborne").
     guard min(na.count, nb.count) >= 4 else { return false }
     if na.count <= nb.count {
         guard ta.count < tb.count, Array(tb.prefix(ta.count)) == ta else { return false }
@@ -139,9 +139,9 @@ private let collaborationWords: Set<String> = [
 /// "Chopin" and the F survive.
 ///
 /// The initial is what keeps this from being a surname free-for-all. Without it, searching
-/// "Nərminə Məmmədova" (absent from MusicBrainz) accepted "Gülyanaq Məmmədova" — a different
-/// singer entirely, who does carry genre votes. Common surnames are exactly where a
-/// database's top guess is least trustworthy.
+/// an unlisted artist with a common surname (e.g. "Alice Smith") could accept a different
+/// singer sharing that surname (e.g. "Bob Smith") who does carry genre votes. Common
+/// surnames are exactly where a database's top guess is least trustworthy.
 func artistSurnamesMatch(_ candidate: String, _ wanted: String) -> Bool {
     let a = normalizedNameTokens(candidate), b = normalizedNameTokens(wanted)
     guard let surnameA = a.last, let surnameB = b.last,

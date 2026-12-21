@@ -12,7 +12,6 @@ final class SpectrumAnalyzer {
     private let fftSetup: FFTSetup
     private let window: [Float]
     private var smoothed: [Float]
-    private let bandEdges: [Int]   // FFT bin index edges per band, computed per sample rate
     private var lastRate: Double = 0
     private var edgesForRate: [(lo: Int, hi: Int)] = []
 
@@ -24,7 +23,6 @@ final class SpectrumAnalyzer {
         vDSP_hann_window(&w, vDSP_Length(SpectrumAnalyzer.fftSize), Int32(vDSP_HANN_NORM))
         window = w
         smoothed = [Float](repeating: 0, count: bandCount)
-        bandEdges = []
     }
 
     deinit { vDSP_destroy_fftsetup(fftSetup) }

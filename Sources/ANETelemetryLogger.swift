@@ -2,7 +2,7 @@ import CoreML
 import Darwin
 import Foundation
 
-/// Always-on, zero-`sudo` telemetry logger for Poise Mix-Fixer (development build only).
+/// Always-on, zero-`sudo` telemetry logger for Poise Mix-Fixer.
 ///
 /// Buffers rolling JSONL records in memory and flushes every 60 s (plus synchronous flush on Quit)
 /// to `~/Library/Logs/Poise/ane_telemetry.jsonl`, combining:

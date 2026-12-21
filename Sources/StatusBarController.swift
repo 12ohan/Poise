@@ -26,7 +26,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     private var didFlushForTermination = false
 
     private let presetDefaultsKey = "Poise.activePresetName"
-    private let autoDefaultsKey   = "Poise.autoEnabled"
     private let didRegisterLoginItemKey = "Poise.didRegisterLoginItem"
     private let eqEnabledKey      = "Poise.eqEnabled"
     private let loudnessKey       = "Poise.loudnessCompensation"
@@ -52,7 +51,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         // Auto detection is ON at every launch, deliberately, and not restored from the
         // last session.
         autoSelector.enabled = true
-        UserDefaults.standard.set(true, forKey: autoDefaultsKey)
 
         if !UserDefaults.standard.bool(forKey: didRegisterLoginItemKey) {
             try? loginItem.register()
@@ -294,7 +292,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         guard let preset = EQPreset.builtIn.first(where: { $0.name == name }) else { return }
         if autoSelector.enabled {
             autoSelector.enabled = false
-            UserDefaults.standard.set(false, forKey: autoDefaultsKey)
         }
         audio.activePreset = preset
         UserDefaults.standard.set(name, forKey: presetDefaultsKey)
@@ -303,7 +300,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
 
     private func toggleAuto() {
         autoSelector.enabled.toggle()
-        UserDefaults.standard.set(autoSelector.enabled, forKey: autoDefaultsKey)
         syncVM()
     }
 
@@ -438,7 +434,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         vm.outputName = audio.outputDeviceName
         vm.canOptInCurrentOutput = audio.currentOutputSupportsOptIn
         vm.currentOutputAllowed = audio.currentOutputAllowed
-        vm.usingSpeakerProfile = audio.isRunning && audio.activeProfile == .desktopSpeakers
         let panelVisible = (panel?.isVisible == true)
         if panelVisible || forceCurve {
             vm.spotifyConnected = autoSelector.spotifyAuth.isConnected
@@ -476,7 +471,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         vm.telemetryGPUWatts = tSnap.gpuWatts
         vm.telemetryGPUThrottles = tSnap.totalGPUThrottles
         vm.telemetryAnomalies = tSnap.anomalyCount
-        vm.telemetryInferences = tSnap.inferenceCount
 
         // Skip expensive curve recomputation while popover is hidden; showPanel() passes forceCurve: true.
         if (forceCurve || panelVisible) && (lastCurveKey != curveKey || vm.responseDB.isEmpty) {

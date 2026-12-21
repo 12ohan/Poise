@@ -23,9 +23,6 @@ final class EQViewModel: ObservableObject {
     /// speakers (never processed).
     @Published var canOptInCurrentOutput = false
     @Published var currentOutputAllowed = false
-    /// True when the active output runs the desktop-speaker profile (rather than the
-    /// built-in jack's headphone correction).
-    @Published var usingSpeakerProfile = false
     @Published var spotifyConnected = false
     @Published var loginEnabled = false
     /// Loudness compensation: the user's switch, whether it can apply on this output, and
@@ -74,9 +71,6 @@ final class EQViewModel: ObservableObject {
     @Published var telemetryGPUWatts: Double = 0
     @Published var telemetryGPUThrottles: Int64 = 0
     @Published var telemetryAnomalies: Int = 0
-    @Published var telemetryInferences: Int = 0
-
-    let presets: [EQPreset] = EQPreset.builtIn
 
     /// Display name of the active preset (or override when analysis is uncertain).
     var presetDisplayName: String {

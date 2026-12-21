@@ -17,7 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        // RT-8 / RT-9: Tear down global muted tap unconditionally and flush measurements/telemetry synchronously.
+        // RT-8 / RT-9: Tear down global muted tap unconditionally and flush telemetry synchronously.
         controller?.shutdownForTermination()
     }
 

@@ -76,7 +76,7 @@ final class AutoPresetSelector {
         }
     }
 
-    /// Record a resolved now-playing track structurally so the view can localize it.
+    /// Record a resolved now-playing track structurally for the view.
     private func markResolved(app: String, artist: String, title: String, kind: DetectionSourceKind?) {
         lastSourceApp = app; lastArtist = artist; lastTitle = title
         lastSourceKind = kind; lastStatus = .playing
@@ -178,8 +178,8 @@ final class AutoPresetSelector {
             return (.classical, "[classical work ♯]")
         }
         // 2. Resolve the reported (artist, title). Skipped when there is no artist to look
-        //    up — a Safari Web App gives a title only, and an artist search on an empty
-        //    string is a wasted round trip through the throttle.
+        //    up — an artist search on an empty string is a wasted round trip through the
+        //    throttle.
         guard !artist.isEmpty else {
             return await resolveFromTitleAlone(title)
         }

@@ -395,7 +395,6 @@ final class AudioEngine {
     private(set) var bypassReason: String? = nil
 
     private let resources = AudioResourceHolder()
-    private var sampleRate: Double = 48000
 
     /// Generation-tokenized async startup & hardware-reconfiguration coalescing.
     private var startGeneration: UInt64 = 0
@@ -538,14 +537,6 @@ final class AudioEngine {
     var stereoAnalysisRingHandle: (ring: StereoAnalysisRingBuffer, sampleRate: Double)? {
         guard isRunning, let ring = resources.stereoAnalysisRing else { return nil }
         return (ring, analysisSampleRate)
-    }
-
-    /// Snapshot the most recent `seconds` of stereo pre-EQ audio for Mix-Fixer analysis.
-    func snapshotStereoAnalysisAudio(seconds: Double) -> (left: [Float], right: [Float], rate: Double)? {
-        guard isRunning, let ring = resources.stereoAnalysisRing else { return nil }
-        let n = Int(analysisSampleRate * seconds)
-        guard let (l, r) = ring.snapshotLast(frames: n) else { return nil }
-        return (l, r, analysisSampleRate)
     }
 
     /// Live 8-band neural Mix-Fixer delta folded in alongside the device baseline & preset.
@@ -980,7 +971,6 @@ final class AudioEngine {
                 tapBufferIndex = 0
             }
 
-            self.sampleRate = usedRate
             self.analysisSampleRate = usedRate
 
             // 6. Allocate lock-free rings and fixed-capacity RT callback context ONCE (zero RT alloc).

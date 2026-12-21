@@ -107,8 +107,6 @@ private func readBrowserTabTitle(bundleID: String, appName: String, useURLPredic
             if it is not running then return ""
             try
                 with timeout of 3 seconds
-                set foundURL to ""
-                set foundTitle to ""
                 -- First try the active tab
                 if (count of windows) > 0 then
                     set activeURL to URL of active tab of front window

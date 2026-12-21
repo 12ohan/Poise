@@ -49,7 +49,7 @@ import Foundation
 ///   are the best fit to the contour difference at 55–75 phon: under 1 dB from 40 Hz up.
 /// - **The treble shelf may not rise above ISO's 12.5 kHz value.** The standard has no data
 ///   above 12.5 kHz, and a shelf left free keeps climbing into 16–20 kHz, where this
-///   earphone already has too much.
+///   headphone already has too much.
 /// - **Caps: bass +6 dB, treble +3 dB.** A boost has to be paid for in preamp to stay clear
 ///   of clipping, and a quieter preamp lowers the listening level, which asks for still more
 ///   boost. Simulated over the whole volume range, uncapped compensation cost up to 6.8 dB of

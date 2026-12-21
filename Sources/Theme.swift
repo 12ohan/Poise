@@ -42,14 +42,8 @@ enum Theme {
     /// glass still has something colorful to refract even when nothing is playing.
     static let idleAccent = Color(hex: 0x5E6AD2)
 
-    /// Popover background gradient (near-black with a faint blue-violet lift).
-    static let bgTop = Color(hex: 0x16181F)
+    /// Popover background gradient base (near-black with a faint blue-violet lift).
     static let bgBottom = Color(hex: 0x0C0D12)
-
-    static let cardFill = Color.white.opacity(0.04)
-    static let cardStroke = Color.white.opacity(0.07)
-    static let textPrimary = Color.white.opacity(0.92)
-    static let textSecondary = Color.white.opacity(0.45)
 
     /// Map an active preset name to its family (for theming). Falls back to idle.
     static func family(forPresetName name: String) -> PresetFamily? {
