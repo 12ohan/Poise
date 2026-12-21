@@ -18,12 +18,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     private let spectrum = SpectrumAnalyzer()
     private var displayTimer: Timer?
     #if !APP_STORE
-    /// Development instrument — see `SpectrumMeasurement`. Runs whether or not the popover
-    /// is open, because the point is to accumulate across ordinary listening.
-    private let measurement = SpectrumMeasurement()
-    private var measurementTimer: Timer?
-    private let measurementQueue = DispatchQueue(label: "com.12ohan.Poise.measurement.work", qos: .utility)
-    private var measurementInFlight = false
     /// Level 3 Neural Mastering EQ (Solo Pure-FP32 CED-Mini + Audio-Driven Track Lock).
     private lazy var mixFixer = MixFixerEngine(audio: audio)
     private var lastMixFixerTrackKey: String = ""
@@ -83,20 +77,15 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         vm.freqs = FrequencyResponse.frequencyAxis(points: 160)
         recomputeCurve()
         syncVM(forceCurve: true)
-        #if !APP_STORE
-        startMeasurementTimer()
-        #endif
     }
 
     /// Unconditional shutdown invoked from both `vm.onQuit` and `AppDelegate.applicationWillTerminate`
-    /// so the global muted Core Audio tap is torn down cleanly and disk logs/measurements flush
+    /// so the global muted Core Audio tap is torn down cleanly and disk logs flush
     /// synchronously with 100% reliability (RT-8 / RT-9).
     func shutdownForTermination() {
         stopDisplayTimer()
         removeClickMonitor()
         #if !APP_STORE
-        measurementTimer?.invalidate()
-        measurementTimer = nil
         mixFixer.stopForTermination()
         #endif
         // Always stop audio unconditionally (muted-tap teardown invariant).
@@ -104,7 +93,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         if !didFlushForTermination {
             didFlushForTermination = true
             #if !APP_STORE
-            measurement?.save(synchronous: true)
             mixFixer.telemetry.flush(synchronous: true)
             #endif
         }
@@ -304,41 +292,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
     }
 
-    // MARK: Live spectrum & background measurement
-
-    #if !APP_STORE
-    /// Samples every 5 s: one 4 s window yields ~46 overlapped 8192-point FFT frames, so a single
-    /// track contributes hundreds. Both the 768 KB ring copy and the 8192-point vDSP FFTs run
-    /// off `@MainActor` on `measurementQueue` (Report 2 #1 / ANE-8).
-    private func startMeasurementTimer() {
-        let timer = Timer(timeInterval: 5.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tickMeasurement() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        measurementTimer = timer
-    }
-
-    private func tickMeasurement() {
-        guard let measurement, !measurementInFlight, audio.isRunning,
-              autoSelector.lastStatus == .playing,
-              let artist = autoSelector.lastArtist, !artist.isEmpty,
-              let title = autoSelector.lastTitle,
-              let handle = audio.analysisRingHandle else { return }
-
-        let presetName = audio.activePreset.name
-        measurementInFlight = true
-        measurementQueue.async { [weak self] in
-            let count = Int(handle.sampleRate * 4.0)
-            if let samples = handle.ring.snapshotLast(count) {
-                measurement.accumulate(samples: samples, rate: handle.sampleRate, artist: artist,
-                                       title: title, preset: presetName)
-            }
-            Task { @MainActor in
-                self?.measurementInFlight = false
-            }
-        }
-    }
-    #endif
+    // MARK: Live spectrum
 
     private func startDisplayTimer() {
         stopDisplayTimer()
