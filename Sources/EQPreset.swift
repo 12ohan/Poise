@@ -59,8 +59,8 @@ struct EQPreset: Codable, Equatable, Identifiable {
     /// genre delta — the active output device's baseline correction is prepended by
     /// `resolved(baseline:)` before the preset reaches the EQ node.
     var bands: [EQBand]
-    /// True for music presets, which sit on top of a per-device baseline (Chu II
-    /// correction on the built-in jack, neutral/none on other allowed outputs).
+    /// True for music presets, which sit on top of a per-device baseline (Sony XM5
+    /// correction on the built-in jack, desktop 2.1 baseline on other allowed outputs).
     /// False for standalone presets (flat, voice) whose filters are absolute.
     var usesDeviceBaseline: Bool = false
     var categoryRaw: String
@@ -163,8 +163,8 @@ struct EQPreset: Codable, Equatable, Identifiable {
     /// Returns the preset with the given device baseline folded in, ready for the EQ node.
     /// Standalone presets (flat, voice) are returned unchanged. Resolving keeps `bands`,
     /// `preampOffsetDB` and `globalGainDB` correct for the device actually in use —
-    /// applying the Chu II in-ear correction to, say, desk speakers would be wrong, so a
-    /// non-headphone output resolves against an empty baseline (genre delta only).
+    /// applying the Sony XM5 headphone correction to, say, desk speakers would be wrong, so a
+    /// non-headphone output resolves against its own speaker baseline (or empty baseline).
     func resolved(baseline: [EQBand]) -> EQPreset {
         guard usesDeviceBaseline else { return self }
         var copy = self
@@ -174,45 +174,13 @@ struct EQPreset: Codable, Equatable, Identifiable {
     }
 }
 
-// MARK: - Chu II measurement-derived baseline
-//
-// Target: Moondrop Chu 2 → Harman in-ear 2019v2. Values are the CONSENSUS of three
-// independent AutoEQ fits published in jaakkopasanen/AutoEq, all measured on
-// IEC-711 / GRAS-RA0045-class couplers against the Harman IE 2019v2 target:
-//   results/HypetheSonics/GRAS RA0045 in-ear/Moondrop Chu 2/…ParametricEQ.txt
-//   results/Kazi/in-ear/Moondrop Chu 2/…ParametricEQ.txt
-//   results/Super Review/in-ear/Moondrop Chu 2/…ParametricEQ.txt
-// We average the dominant bands and drop single-measurer outliers for a robust fit.
-//
-// IMPORTANT — why these supersede the earlier hand-set values: a PEQ is only valid
-// for the coupler+target pair it was fit on. The previous baseline mixed a B&K-5128
-// (4620) style measurement with the GRAS-derived Harman target — which are
-// mathematically incompatible — and as a result (a) MISSED the ~6 kHz correction
-// that every real fit applies, and (b) BOOSTED the 10 kHz shelf when the Chu 2 in
-// fact has *excess* upper treble (the ~14 kHz overshoot noted by ASR) that must be
-// CUT. This 711-consistent consensus fixes both. The Chu 2 already tracks Harman
-// closely, so the correction stays light.
-//
-// What this baseline does to a Chu 2:
-//   - trims the 100–200 Hz mid-bass bloom (-3.5 LSC, -3.0 PK @170) while keeping
-//     sub-bass extension (+2.0 PK @68)
-//   - fills the ~730 Hz lower-mid body (+2.0)
-//   - softens the ~3.2 kHz upper-mid (-1.5)
-//   - lifts the recessed ~6 kHz presence (+3.0)  ← the band the old baseline lacked
-//   - tames excess air above 10 kHz (-2.0 HSC)   ← old baseline wrongly boosted this
-//
-// Every music preset below is THIS baseline + a small genre-specific delta (±1–4 dB
-// at a couple of points). The baseline ALWAYS applies (all filters run in series and
-// their dB gains sum); the genre delta is relative seasoning, not a replacement.
-// Speech / dialogue is a separate path (Harman music target doesn't apply there).
-
 // MARK: - Sony WH-1000XM5 measurement-derived baseline (Oratory1990 / AutoEq)
 //
 // Target: Sony WH-1000XM5 (powered on / ANC on, wired) → Harman Over-Ear 2018.
 // Exact 10-band GRAS measurement from jaakkopasanen/AutoEq:
 //   results/oratory1990/over-ear/Sony WH-1000XM5/Sony WH-1000XM5 ParametricEQ.txt
 // Preamp is computed dynamically by `EQPreset.preampOffsetDB` (~ -6.2 dB on Natural).
-let chuIIBaseline: [EQBand] = [
+let xm5Baseline: [EQBand] = [
     ls(105,   -3.2, q: 0.70),   // trims XM5 low-bass bloat
     pk(63,    +0.4, q: 2.13),   // subtle sub-bass fill
     pk(173,   -5.6, q: 0.96),   // main XM5 mid-bass mud cut
@@ -253,13 +221,13 @@ let desktopSpeakerBaseline: [EQBand] = [
     hs(10000, +2.0, q: 0.70),   // air lost to the small drivers' roll-off
 ]
 
-/// Helper: a music preset carrying ONLY its genre delta. The device baseline (Chu II
-/// correction on the built-in jack, empty on other allowed outputs) is prepended later by
-/// `EQPreset.resolved(baseline:)`, so the same preset works correctly on both.
+/// Helper: a music preset carrying ONLY its genre delta. The device baseline (Sony XM5
+/// correction on the built-in jack, desktop 2.1 baseline on other allowed outputs) is
+/// prepended later by `EQPreset.resolved(baseline:)`, so the same preset works correctly on both.
 /// No makeup gain — the volume drop from the Harman bass-cut is intentional;
 /// keeping headroom means the limiter never compresses transients, so dynamics
 /// stay pristine. User can compensate at the system volume control.
-private func chu(_ name: String, _ category: PresetCategory, delta: [EQBand] = []) -> EQPreset {
+private func musicPreset(_ name: String, _ category: PresetCategory, delta: [EQBand] = []) -> EQPreset {
     EQPreset(name: name, category: category, bands: delta, usesDeviceBaseline: true)
 }
 
@@ -271,54 +239,54 @@ extension EQPreset {
 
     static let flat = EQPreset(name: "Flat (EQ off)", category: .utility, bands: [])
 
-    /// Pure measurement-derived correction. Goal: Chu II → Harman 2019v2 target.
-    /// This is what the IEM "should" sound like according to controlled-listening research.
-    static let natural = chu("Sony XM5 — Natural (Harman)", .utility)
+    /// Pure measurement-derived correction. Goal: Sony WH-1000XM5 → Harman Over-Ear 2018 target.
+    /// This is what the headphone "should" sound like according to controlled-listening research.
+    static let natural = musicPreset("Sony XM5 — Natural (Harman)", .utility)
 
     // MARK: Bass-driven (baseline + sub-bass extension on top)
 
-    static let hipHop = chu("Hip-Hop / Rap", .bass, delta: [
+    static let hipHop = musicPreset("Hip-Hop / Rap", .bass, delta: [
         pk(50, +2.0, q: 0.7),    // extra 808 sub-bass
     ])
 
-    static let trap = chu("Trap", .bass, delta: [
+    static let trap = musicPreset("Trap", .bass, delta: [
         pk(40, +4.0, q: 0.6),    // extreme sub for trap 808s
         pk(200, -1.5, q: 1.0),   // keep low-mid clean against heavy sub
     ])
 
-    static let edm = chu("EDM / Electronic / House", .bass, delta: [
+    static let edm = musicPreset("EDM / Electronic / House", .bass, delta: [
         pk(50, +2.0, q: 0.7),    // sub-bass push for dance floor energy
     ])
 
-    static let dnb = chu("Drum & Bass / Dubstep", .bass, delta: [
+    static let dnb = musicPreset("Drum & Bass / Dubstep", .bass, delta: [
         pk(50, +3.0, q: 0.7),    // strong sub
         pk(80, -1.0, q: 1.0),    // separation between sub and kick
     ])
 
-    static let rnb = chu("R&B / Soul / Funk", .bass, delta: [
+    static let rnb = musicPreset("R&B / Soul / Funk", .bass, delta: [
         pk(250, +1.0, q: 1.0),   // warmth fill
         pk(2500, +1.0, q: 1.0),  // gentle vocal presence
     ])
 
     // MARK: Pop / Mainstream
 
-    static let pop = chu("Pop", .pop, delta: [
+    static let pop = musicPreset("Pop", .pop, delta: [
         pk(80, +1.0, q: 0.7),    // hint of extra warmth
     ])
 
-    static let kpop = chu("K-Pop / J-Pop", .pop, delta: [
+    static let kpop = musicPreset("K-Pop / J-Pop", .pop, delta: [
         pk(80, +1.0, q: 0.7),
         pk(12500, -1.5, q: 1.0), // Korean/Japanese mixes often have hot upper treble
     ])
 
     // MARK: Rock / Metal
 
-    static let rock = chu("Rock", .rock, delta: [
+    static let rock = musicPreset("Rock", .rock, delta: [
         pk(100, +1.0, q: 0.7),   // bass warmth
         pk(1500, +1.0, q: 1.0),  // guitar body
     ])
 
-    static let metal = chu("Metal", .rock, delta: [
+    static let metal = musicPreset("Metal", .rock, delta: [
         pk(100, +1.0, q: 0.7),
         pk(1500, +1.0, q: 1.0),
         pk(6000, -1.0, q: 1.2),  // cymbal fizz / digital harshness
@@ -326,36 +294,36 @@ extension EQPreset {
 
     // MARK: Acoustic / Classical
 
-    static let acoustic = chu("Acoustic / Folk / Country", .acoustic)
-    static let jazz     = chu("Jazz", .acoustic)
+    static let acoustic = musicPreset("Acoustic / Folk / Country", .acoustic)
+    static let jazz     = musicPreset("Jazz", .acoustic)
 
-    static let classical = chu("Classical / Orchestral", .acoustic, delta: [
+    static let classical = musicPreset("Classical / Orchestral", .acoustic, delta: [
         pk(40, +1.5, q: 0.7),    // orchestral low extension
     ])
 
-    static let blues = chu("Blues", .acoustic, delta: [
+    static let blues = musicPreset("Blues", .acoustic, delta: [
         pk(80, +1.0, q: 0.7),
     ])
 
     // MARK: World / Latin / Reggae
 
-    static let latin = chu("Latin / Reggaeton", .world, delta: [
+    static let latin = musicPreset("Latin / Reggaeton", .world, delta: [
         pk(50, +3.0, q: 0.7),    // perreo bass
     ])
 
-    static let reggae = chu("Reggae / Ska / Dancehall", .world, delta: [
+    static let reggae = musicPreset("Reggae / Ska / Dancehall", .world, delta: [
         pk(80, +2.0, q: 0.7),
     ])
 
-    static let world = chu("World Music", .world)
+    static let world = musicPreset("World Music", .world)
 
     // MARK: Ambient / Indie
 
-    static let indie = chu("Indie / Alternative", .ambient, delta: [
+    static let indie = musicPreset("Indie / Alternative", .ambient, delta: [
         pk(80, +0.5, q: 0.7),
     ])
 
-    static let ambient = chu("Ambient / New Age", .ambient, delta: [
+    static let ambient = musicPreset("Ambient / New Age", .ambient, delta: [
         pk(50, +1.0, q: 0.7),
     ])
 

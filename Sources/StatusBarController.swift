@@ -450,7 +450,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         vm.loudnessLowDB = loudness?.lowGainDB ?? 0.0
         vm.loudnessHighDB = loudness?.highGainDB ?? 0.0
         vm.xm5SealTrimDB = Double(audio.xm5SealTrimDB)
-        vm.canAdjustXM5SealTrim = (audio.activeProfile == .chuII)
+        vm.canAdjustXM5SealTrim = (audio.activeProfile == .xm5)
 
         autoSelector.externalBoundaryDetectorActive = mixFixer.enabled && mixFixer.isLoaded && audio.isRunning
         mixFixer.syncPresetEligibility(notify: false)

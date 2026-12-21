@@ -30,3 +30,10 @@ YTMRsProvider
 SafariWebAppProvider
 music\.youtube\.com
 testYouTubeMusic
+
+# Slice 6: Hardware identity de-skinning (chuII -> xm5)
+chuIIBaseline
+\.chuII\b
+Moondrop
+Chu II
+\bchu\(

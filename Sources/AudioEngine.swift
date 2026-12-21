@@ -439,7 +439,7 @@ final class AudioEngine {
     }
 
     /// User XM5 earpad/glasses fit & seal low-shelf trim (-3.0 ... +4.0 dB), applied directly
-    /// to baseline slot 0 (`ls(105, -3.2 + xm5SealTrimDB)`) when `activeProfile == .chuII`.
+    /// to baseline slot 0 (`ls(105, -3.2 + xm5SealTrimDB)`) when `activeProfile == .xm5`.
     private var _xm5SealTrimDB: Float = 0.0
     var xm5SealTrimDB: Float {
         get { _xm5SealTrimDB }
@@ -651,7 +651,7 @@ final class AudioEngine {
 
         // Built-in 3.5 mm jack → always on, with the headphone baseline profile.
         if outputIsBuiltinHeadphoneJack(id) {
-            activeProfile = .chuII
+            activeProfile = .xm5
             return true
         }
 
@@ -673,7 +673,7 @@ final class AudioEngine {
 
     // MARK: Per-device profile & memoized resolve()
 
-    private(set) var activeProfile: OutputProfile = .chuII {
+    private(set) var activeProfile: OutputProfile = .xm5 {
         didSet {
             if activeProfile != oldValue {
                 invalidateResolvedCache()
@@ -715,7 +715,7 @@ final class AudioEngine {
     var loudnessState: LoudnessCompensation.Result? { resolvedState().loudness }
 
     /// Whether compensation can apply on this output at all.
-    var loudnessAvailable: Bool { activeProfile == .chuII && outputVolumeDB != nil }
+    var loudnessAvailable: Bool { activeProfile == .xm5 && outputVolumeDB != nil }
 
     private func computeResolved() -> ResolvedState {
         let sr = analysisSampleRate > 0 ? analysisSampleRate : 48000
@@ -724,8 +724,8 @@ final class AudioEngine {
         let baselineBands: [EQBand]
         if isMusicPresetActive {
             switch activeProfile {
-            case .chuII:
-                var b = chuIIBaseline
+            case .xm5:
+                var b = xm5Baseline
                 if !b.isEmpty {
                     b[0].gain = -3.2 + _xm5SealTrimDB
                 }
@@ -1281,8 +1281,8 @@ final class AudioEngine {
         // Slots 0..9: default to XM5 baseline geometries at 0 dB gain.
         for i in 0..<Self.baselineSlotCount where (Self.baselineSlotStart + i) < count {
             let nb = node.bands[Self.baselineSlotStart + i]
-            if i < chuIIBaseline.count {
-                let b = chuIIBaseline[i]
+            if i < xm5Baseline.count {
+                let b = xm5Baseline[i]
                 nb.filterType = b.filterType.avType
                 nb.frequency = b.frequency
                 nb.bandwidth = effectiveAppleBandwidth(for: b, sampleRate: sr)
@@ -1576,7 +1576,7 @@ final class AudioEngine {
         let volume = Self.readVolumeDB(resources.volumeObservedDevice)
         if let a = volume, let b = outputVolumeDB, abs(a - b) < 0.1 { return }
         outputVolumeDB = volume
-        guard loudnessCompensationEnabled, activeProfile == .chuII else { return }
+        guard loudnessCompensationEnabled, activeProfile == .xm5 else { return }
         applyPreset()
         onStateChange?()
     }

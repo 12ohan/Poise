@@ -5,19 +5,20 @@ import Foundation
 /// Poise's genre presets are a small delta (±1–4 dB) layered on a baseline. Which
 /// baseline is correct depends entirely on the transducer:
 ///
-///   - `.chuII` — the built-in 3.5 mm headphone jack, the combo this app was measured
-///     for. Applies the Chu II → Harman in-ear correction.
+///   - `.xm5` — the built-in 3.5 mm headphone jack, the combo this app was measured
+///     for. Applies the Sony WH-1000XM5 → Harman Over-Ear 2018 baseline.
 ///   - `.desktopSpeakers` — any OTHER output the user has explicitly opted in (desk
 ///     speakers fed from an HDMI monitor, a small 2.1 set, …). Applies the desktop-2.1
-///     correction, NOT the in-ear one: an IEC-711 coupler correction has nothing to do
-///     with a speaker radiating into a room, so reusing it there would degrade the sound.
+///     correction, NOT the headphone one: an over-ear GRAS headphone correction has
+///     nothing to do with a speaker radiating into a room, so reusing it there would
+///     degrade the sound.
 enum OutputProfile {
-    case chuII
+    case xm5
     case desktopSpeakers
 
     var baseline: [EQBand] {
         switch self {
-        case .chuII:           return chuIIBaseline
+        case .xm5:             return xm5Baseline
         case .desktopSpeakers: return desktopSpeakerBaseline
         }
     }
