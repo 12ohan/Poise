@@ -1,0 +1,4 @@
+# Poise Graveyard Patterns (managed strictly by cleanup orchestrator)
+# One Python/UTF-8 regex per line. Blank lines and lines starting with '#' are ignored.
+# Every active regex is banned from Sources/, Resources/ (paths + text files),
+# build.sh, and the built binary (build/Poise.app/Contents/MacOS/Poise).
