@@ -15,7 +15,7 @@ final class EQViewModel: ObservableObject {
     /// selection instead of a stale manual pick.
     @Published var autoHasSource = false
     /// Active preset's stable identity key (== EQPreset.name). Used for theming and chip
-    /// matching; shown to the user via `presetDisplayName` (localized).
+    /// matching; shown to the user via `presetDisplayName`.
     @Published var presetName = EQPreset.flat.name
     @Published var outputName = "—"
     /// Per-device opt-in state for the CURRENT output (see DeviceEQPolicy). The switch is
@@ -42,7 +42,7 @@ final class EQViewModel: ObservableObject {
     @Published var nowArtist: String = ""
     @Published var nowTitle: String = ""
     @Published var detectionSourceKind: DetectionSourceKind? = nil
-    /// Localized name of the preset pinned to the playing track, nil when it isn't pinned.
+    /// Name of the preset pinned to the playing track, nil when it isn't pinned.
     @Published var pinnedPresetName: String? = nil
     /// A track has to be readable before there is anything to pin it to.
     @Published var canPinTrack: Bool = false
@@ -78,13 +78,12 @@ final class EQViewModel: ObservableObject {
 
     let presets: [EQPreset] = EQPreset.builtIn
 
-    /// Localized display name of the active preset (English default / Turkish selectable).
+    /// Display name of the active preset (or override when analysis is uncertain).
     var presetDisplayName: String {
-        if let genreLabelOverride { return genreLabelOverride }
-        return EQPreset.displayName(forName: presetName)
+        genreLabelOverride ?? presetName
     }
 
-    /// Localized "· <source>" label for the genre line (MusicBrainz / catalog / analyzing …).
+    /// "· <source>" label for the genre line (MusicBrainz / catalog / analyzing …).
     var detectionSource: String { detectionSourceKind?.label ?? "" }
 
     /// Accent color: prefer the color extracted from album art (Apple-Music style),
@@ -119,7 +118,6 @@ final class EQViewModel: ObservableObject {
     var onToggleMixFixer: () -> Void = {}
     var onSetMixFixerStrength: (Double) -> Void = { _ in }
     var onOpenTelemetryLog: () -> Void = {}
-    var onSetLanguage: (AppLanguage) -> Void = { _ in }
     var onToggleCurrentOutput: () -> Void = {}
     var onOpenPrivacy: () -> Void = {}
     var onOpenLicenses: () -> Void = {}

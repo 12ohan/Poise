@@ -114,7 +114,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         vm.onToggleMixFixer = { [weak self] in self?.toggleMixFixer() }
         vm.onSetMixFixerStrength = { [weak self] val in self?.setMixFixerStrength(val) }
         vm.onOpenTelemetryLog = { [weak self] in self?.openTelemetryLog() }
-        vm.onSetLanguage    = { [weak self] lang in self?.setLanguage(lang) }
         vm.onToggleCurrentOutput = { [weak self] in
             guard let self else { return }
             self.audio.setCurrentOutputAllowed(!self.audio.currentOutputAllowed)
@@ -131,11 +130,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     private static func openProjectPage(_ path: String) {
         guard let url = URL(string: "https://github.com/12ohan/Poise/blob/main/\(path)") else { return }
         NSWorkspace.shared.open(url)
-    }
-
-    private func setLanguage(_ lang: AppLanguage) {
-        Loc.shared.setLanguage(lang)   // @Published → the observing popover re-renders in the new language
-        syncVM()
     }
 
     /// Routes a transport press to whatever supported player is currently playing.
@@ -355,7 +349,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
             if loginItem.status == .enabled { try loginItem.unregister() }
             else { try loginItem.register() }
         } catch {
-            presentAlert(title: Loc.shared.t("Could not update login item", "Açılışta başlatma ayarı güncellenemedi"),
+            presentAlert(title: "Could not update login item",
                          body: error.localizedDescription)
         }
         syncVM()
@@ -436,7 +430,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
            autoSelector.lastStatus == .playing {
             vm.canPinTrack = true
             vm.pinnedPresetName = PinnedPresets.presetName(artist: artist, title: title)
-                .map { EQPreset.displayName(forName: $0) }
         } else {
             vm.canPinTrack = false
             vm.pinnedPresetName = nil
@@ -534,24 +527,21 @@ final class StatusBarController: NSObject, NSWindowDelegate {
             ("Edge",        #"tell application id "com.microsoft.edgemac" to if it is running then if (count of windows) > 0 then return URL of active tab of front window"#),
         ]
         Task { @MainActor in
-            let loc = Loc.shared
-            var report = loc.t("Each line is a source. ✓ = allowed, ⚠ = not allowed, • = closed/absent\n\n",
-                               "Her satır bir kaynak. ✓ = izinli, ⚠ = izin yok, • = kapalı/yok\n\n")
+            var report = "Each line is a source. ✓ = allowed, ⚠ = not allowed, • = closed/absent\n\n"
             for (name, script) in apps {
                 switch await AppleScriptRunner.run(script) {
-                case .success(let s):      report += "✓ \(name): \(s.isEmpty ? loc.t("(not playing)", "(çalmıyor)") : String(s.prefix(50)))\n"
-                case .permissionDenied:    report += "⚠ \(name): " + loc.t("automation permission DENIED", "otomasyon izni REDDEDİLDİ") + "\n"
-                case .appNotRunning:       report += "• \(name): " + loc.t("not installed or not running", "yüklü değil veya çalışmıyor") + "\n"
-                case .otherError(let c, let m): report += "✗ \(name): " + loc.t("error", "hata") + " \(c) — \(m.prefix(60))\n"
+                case .success(let s):      report += "✓ \(name): \(s.isEmpty ? "(not playing)" : String(s.prefix(50)))\n"
+                case .permissionDenied:    report += "⚠ \(name): automation permission DENIED\n"
+                case .appNotRunning:       report += "• \(name): not installed or not running\n"
+                case .otherError(let c, let m): report += "✗ \(name): error \(c) — \(m.prefix(60))\n"
                 }
             }
-            report += loc.t("\nIf you see ⚠: System Settings → Privacy & Security → Automation → Poise",
-                            "\n⚠ varsa: Sistem Ayarları → Gizlilik ve Güvenlik → Otomasyon → Poise")
+            report += "\nIf you see ⚠: System Settings → Privacy & Security → Automation → Poise"
             let alert = NSAlert()
-            alert.messageText = loc.t("Automation access status", "Otomasyon erişim durumu")
+            alert.messageText = "Automation access status"
             alert.informativeText = report
-            alert.addButton(withTitle: loc.t("OK", "Tamam"))
-            alert.addButton(withTitle: loc.t("Open Settings", "Ayarları Aç"))
+            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: "Open Settings")
             if alert.runModal() == .alertSecondButtonReturn,
                let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
                 NSWorkspace.shared.open(url)
@@ -560,47 +550,35 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     }
 
     private func showDetectionDetail() {
-        let loc = Loc.shared
         let alert = NSAlert()
-        alert.messageText = loc.t("Why this genre?", "Bu tür neden seçildi?")
-        alert.informativeText = autoSelector.lastDetection + loc.t(
-            """
+        alert.messageText = "Why this genre?"
+        alert.informativeText = autoSelector.lastDetection + """
 
 
             Reading it: `[name ♪]` came from MusicBrainz votes, `[name ♯]` from a classical \
             work title, a bare `[name]` from the iTunes catalog, and `[style · NN%]` is the \
             audio classifier naming its single most probable Discogs style.
-            """,
             """
-
-
-            Okuma: `[ad ♪]` MusicBrainz oylarından, `[ad ♯]` klasik eser başlığından, \
-            işaretsiz `[ad]` iTunes kataloğundan gelir; `[stil · %NN]` ise ses \
-            sınıflandırıcının en olası tek Discogs stilidir.
-            """)
         alert.runModal()
     }
 
     private func pinCurrentTrack() {
         guard let artist = autoSelector.lastArtist, let title = autoSelector.lastTitle else { return }
-        let loc = Loc.shared
         let current = PinnedPresets.presetName(artist: artist, title: title)
 
         let alert = NSAlert()
-        alert.messageText = loc.t("Pin a preset to this track", "Bu parçaya preset sabitle")
-        alert.informativeText = "\(artist) — \(title)\n\n" + loc.t(
-            "A pinned track always uses this curve. Detection is skipped for it entirely.",
-            "Sabitlenen parça her zaman bu eğriyi kullanır. O parça için tespit tamamen atlanır.")
+        alert.messageText = "Pin a preset to this track"
+        alert.informativeText = "\(artist) — \(title)\n\nA pinned track always uses this curve. Detection is skipped for it entirely."
 
         let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 260, height: 25))
         let presets = EQPreset.builtIn
-        popup.addItems(withTitles: presets.map(\.displayName))
+        popup.addItems(withTitles: presets.map(\.name))
         popup.selectItem(at: presets.firstIndex { $0.name == (current ?? audio.activePreset.name) } ?? 0)
         alert.accessoryView = popup
 
-        alert.addButton(withTitle: loc.t("Pin", "Sabitle"))
-        alert.addButton(withTitle: loc.t("Cancel", "Vazgeç"))
-        if current != nil { alert.addButton(withTitle: loc.t("Remove pin", "Sabitlemeyi kaldır")) }
+        alert.addButton(withTitle: "Pin")
+        alert.addButton(withTitle: "Cancel")
+        if current != nil { alert.addButton(withTitle: "Remove pin") }
 
         switch alert.runModal() {
         case .alertFirstButtonReturn:
@@ -617,18 +595,16 @@ final class StatusBarController: NSObject, NSWindowDelegate {
 
     private func testYouTubeMusic() {
         Task { @MainActor in
-            let loc = Loc.shared
-            var report = loc.t("Each line is a browser. ✓ = reading, ⚠ = setting missing\n\n",
-                               "Her satır bir tarayıcı. ✓ = okuyor, ⚠ = ayar eksik\n\n")
+            var report = "Each line is a browser. ✓ = reading, ⚠ = setting missing\n\n"
             let browsers: [YouTubeMusicService.BrowserKind] = [.chrome, .arc, .brave, .edge, .safari]
             for browser in browsers {
                 report += "\(browser.appName): \(await YouTubeMusicService.diagnose(browser: browser))\n"
             }
-            report += loc.t("\nIf you see ⚠, in the browser:\n", "\nEğer ⚠ görüyorsan tarayıcıda:\n")
+            report += "\nIf you see ⚠, in the browser:\n"
             report += "  • Chrome/Brave/Edge/Arc: View → Developer → 'Allow JavaScript from Apple Events'\n"
-            report += "  • Safari: Settings → Advanced → 'Show Develop menu' → Develop → " + loc.t("same", "aynısı") + "\n"
+            report += "  • Safari: Settings → Advanced → 'Show Develop menu' → Develop → same\n"
             let alert = NSAlert()
-            alert.messageText = loc.t("YouTube Music access status", "YouTube Music erişim durumu")
+            alert.messageText = "YouTube Music access status"
             alert.informativeText = report
             alert.runModal()
         }
@@ -639,13 +615,11 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     private func spotifyMenu() {
         let auth = autoSelector.spotifyAuth
         if auth.isConnected {
-            let loc = Loc.shared
             let alert = NSAlert()
-            alert.messageText = loc.t("Spotify connection", "Spotify bağlantısı")
-            alert.informativeText = loc.t("Poise is connected to your Spotify account. Pre-fetch is active.\n\nDo you want to disconnect?",
-                                          "Poise Spotify hesabına bağlı. Pre-fetch aktif.\n\nBağlantıyı kaldırmak ister misin?")
-            alert.addButton(withTitle: loc.t("Stay connected", "Bağlı tut"))
-            alert.addButton(withTitle: loc.t("Disconnect", "Bağlantıyı kaldır"))
+            alert.messageText = "Spotify connection"
+            alert.informativeText = "Poise is connected to your Spotify account. Pre-fetch is active.\n\nDo you want to disconnect?"
+            alert.addButton(withTitle: "Stay connected")
+            alert.addButton(withTitle: "Disconnect")
             if alert.runModal() == .alertSecondButtonReturn { auth.disconnect(); syncVM(forceCurve: true) }
             return
         }
@@ -654,10 +628,9 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     }
 
     private func promptForClientID() {
-        let loc = Loc.shared
         let alert = NSAlert()
-        alert.messageText = loc.t("Spotify Client ID required", "Spotify Client ID gerekli")
-        alert.informativeText = loc.t("""
+        alert.messageText = "Spotify Client ID required"
+        alert.informativeText = """
         Create an app in the Spotify Developer dashboard:
 
         1. https://developer.spotify.com/dashboard
@@ -665,21 +638,13 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         3. Redirect URI: \(SpotifyAuth.redirectURI)
         4. Choose the Web API → Save
         5. Copy the Client ID from Settings and paste it below
-        """, """
-        Spotify Developer dashboard'da bir uygulama oluştur:
-
-        1. https://developer.spotify.com/dashboard
-        2. "Create app" → ad: Poise
-        3. Redirect URI: \(SpotifyAuth.redirectURI)
-        4. Web API'yi seç → Save
-        5. Settings'ten Client ID'yi kopyala ve aşağıya yapıştır
-        """)
+        """
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 380, height: 24))
-        input.placeholderString = loc.t("32-character hex Client ID", "32 karakterlik hex Client ID")
+        input.placeholderString = "32-character hex Client ID"
         alert.accessoryView = input
-        alert.addButton(withTitle: loc.t("Continue", "Devam"))
-        alert.addButton(withTitle: loc.t("Open Dashboard", "Dashboard'u Aç"))
-        alert.addButton(withTitle: loc.t("Cancel", "Vazgeç"))
+        alert.addButton(withTitle: "Continue")
+        alert.addButton(withTitle: "Open Dashboard")
+        alert.addButton(withTitle: "Cancel")
         switch alert.runModal() {
         case .alertFirstButtonReturn:
             let id = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -697,11 +662,10 @@ final class StatusBarController: NSObject, NSWindowDelegate {
             do {
                 try await autoSelector.spotifyAuth.connect()
                 syncVM(forceCurve: true)
-                presentAlert(title: Loc.shared.t("Spotify connected ✓", "Spotify bağlandı ✓"),
-                             body: Loc.shared.t("Pre-fetch active. In automatic preset mode the next track is prepared in advance.",
-                                                "Pre-fetch aktif. Otomatik preset modunda sıradaki şarkı önceden hazırlanır."))
+                presentAlert(title: "Spotify connected ✓",
+                             body: "Pre-fetch active. In automatic preset mode the next track is prepared in advance.")
             } catch {
-                presentAlert(title: Loc.shared.t("Connection failed", "Bağlantı başarısız"),
+                presentAlert(title: "Connection failed",
                              body: error.localizedDescription)
             }
         }

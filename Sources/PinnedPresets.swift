@@ -7,8 +7,7 @@ import Foundation
 /// tone. For the handful of records actually played on repeat, a guess is the wrong
 /// mechanism: this is where the answer gets stated once and stops being re-decided.
 ///
-/// The stored value is `EQPreset.name`, the stable identity key — localized labels live in
-/// `displayName` — so a pin survives a language switch.
+/// The stored value is `EQPreset.name`, the stable preset identity key.
 enum PinnedPresets {
     private static let defaultsKey = "Poise.pinnedPresets"
 

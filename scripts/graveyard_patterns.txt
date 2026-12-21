@@ -11,3 +11,14 @@ SpectrumMeasurement
 APP_STORE
 SANDBOX_PROBE
 AppStoreScreenshotRenderer
+
+# Slice 4: Complete Turkish removal
+Türkçe
+AppLanguage
+Loc\.shared
+turkishFolk
+(?i)arabesk
+Varsayılan
+Bas ağırlıklı
+Düz \(EQ kapalı\)
+Halk / Bozlak

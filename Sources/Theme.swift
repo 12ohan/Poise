@@ -53,8 +53,6 @@ enum Theme {
 
     /// Map an active preset name to its family (for theming). Falls back to idle.
     static func family(forPresetName name: String) -> PresetFamily? {
-        if name == EQPreset.arabesk.name { return .acoustic }
-        if name == EQPreset.turkishFolk.name { return .world }
         for f in PresetFamily.allCases where f.preset.name == name { return f }
         return nil
     }

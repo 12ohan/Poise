@@ -657,8 +657,7 @@ final class AudioEngine {
 
         // Built-in speakers stay off: Apple's own DSP already tunes them.
         if outputIsBuiltinSpeaker(id) {
-            bypassReason = L.t("\(outputDeviceName) — EQ off (Apple's own speaker DSP is left alone)",
-                               "\(outputDeviceName) — EQ kapalı (Apple'ın hoparlör DSP'sine dokunulmuyor)")
+            bypassReason = "\(outputDeviceName) — EQ off (Apple's own speaker DSP is left alone)"
             return false
         }
 
@@ -668,8 +667,7 @@ final class AudioEngine {
             return true
         }
 
-        bypassReason = L.t("\(outputDeviceName) — EQ off (enable it for this output in settings)",
-                           "\(outputDeviceName) — EQ kapalı (ayarlardan bu çıkış için aç)")
+        bypassReason = "\(outputDeviceName) — EQ off (enable it for this output in settings)"
         return false
     }
 
@@ -919,7 +917,7 @@ final class AudioEngine {
             var newTapID = AudioObjectID(kAudioObjectUnknown)
             try caCheck(
                 AudioHardwareCreateProcessTap(tapDesc, &newTapID),
-                "Process tap oluşturulamadı"
+                "Failed to create process tap"
             )
             resources.tapID = newTapID
 
@@ -933,7 +931,7 @@ final class AudioEngine {
             var fmtSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
             try caCheck(
                 AudioObjectGetPropertyData(newTapID, &fmtAddr, 0, nil, &fmtSize, &tapFormat),
-                "Tap formatı okunamadı"
+                "Failed to read tap format"
             )
 
             // 3. Read output device native sample rate.
@@ -1036,7 +1034,7 @@ final class AudioEngine {
                     kAudioUnitScope_Global, 0,
                     &hwID, UInt32(MemoryLayout<AudioDeviceID>.size)
                 ),
-                "AVAudioEngine çıkış cihazı ayarlanamadı"
+                "Failed to set AVAudioEngine output device"
             )
 
             guard let avFormat = AVAudioFormat(
@@ -1071,15 +1069,15 @@ final class AudioEngine {
             // ignores `outputVolume` set prior to graph attachment).
             try caCheck(
                 AudioUnitSetParameter(lim.audioUnit, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.007, 0),
-                "Limiter attack ayarlanamadı"
+                "Failed to set limiter attack"
             )
             try caCheck(
                 AudioUnitSetParameter(lim.audioUnit, kLimiterParam_DecayTime, kAudioUnitScope_Global, 0, 0.080, 0),
-                "Limiter decay ayarlanamadı"
+                "Failed to set limiter decay"
             )
             try caCheck(
                 AudioUnitSetParameter(lim.audioUnit, kLimiterParam_PreGain, kAudioUnitScope_Global, 0, 0.0, 0),
-                "Limiter preGain ayarlanamadı"
+                "Failed to set limiter preGain"
             )
             resources.limiter = lim
             resources.postCeilingNode = ceilingMixer
@@ -1110,13 +1108,13 @@ final class AudioEngine {
             var newProcID: AudioDeviceIOProcID?
             try caCheck(
                 AudioDeviceCreateIOProcID(newAggID, poiseIOProc, UnsafeMutableRawPointer(ctxPtr), &newProcID),
-                "IOProc oluşturulamadı"
+                "Failed to create IOProc"
             )
             resources.procID = newProcID
 
             try caCheck(
                 AudioDeviceStart(newAggID, newProcID),
-                "Aggregate device başlatılamadı"
+                "Failed to start aggregate device"
             )
 
             isRunning = true
@@ -1191,7 +1189,7 @@ final class AudioEngine {
         var newAggID = AudioObjectID(kAudioObjectUnknown)
         try caCheck(
             AudioHardwareCreateAggregateDevice(aggDesc as CFDictionary, &newAggID),
-            "Aggregate device oluşturulamadı"
+            "Failed to create aggregate device"
         )
         let aggInBufs = deviceInputBufferCount(newAggID)
         // CoreAudio appends the process tap stream AFTER sub-device input streams (`0..<subInBufs`).

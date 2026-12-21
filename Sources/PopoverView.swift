@@ -5,7 +5,6 @@ import SwiftUI
 @available(macOS 26.0, *)
 struct PopoverView: View {
     @ObservedObject var vm: EQViewModel
-    @ObservedObject private var loc = Loc.shared   // re-render on language switch
     @State private var showSettings = false
     @State private var onboardingPage = 0
     @AppStorage(StatusBarController.onboardingKey) private var hasSeenOnboarding = false
@@ -71,7 +70,7 @@ struct PopoverView: View {
 
             Button(action: advanceOnboarding) {
                 HStack(spacing: 7) {
-                    Text(onboardingPage == 2 ? loc.t("Start listening", "Dinlemeye başla") : loc.t("Continue", "Devam"))
+                    Text(onboardingPage == 2 ? "Start listening" : "Continue")
                     Image(systemName: onboardingPage == 2 ? "checkmark" : "arrow.right")
                 }
                 .font(.system(size: 12, weight: .bold))
@@ -95,23 +94,20 @@ struct PopoverView: View {
 
     private var onboardingTitle: String {
         switch onboardingPage {
-        case 0: return loc.t("Your music, tuned live", "Müziğin, anında ayarlı")
-        case 1: return loc.t("Private by design", "Gizlilik odaklı")
-        default: return loc.t("Set it and forget it", "Aç ve müziğe bırak")
+        case 0: return "Your music, tuned live"
+        case 1: return "Private by design"
+        default: return "Set it and forget it"
         }
     }
 
     private var onboardingBody: String {
         switch onboardingPage {
         case 0:
-            return loc.t("Poise shapes system audio in real time and follows the character of every track.",
-                         "Poise sistem sesini gerçek zamanlı biçimlendirir ve her parçanın karakterini takip eder.")
+            return "Poise shapes system audio in real time and follows the character of every track."
         case 1:
-            return loc.t("Audio stays on this Mac. Permission is used only to process sound and play it straight back.",
-                         "Ses bu Mac'te kalır. İzin yalnızca sesi işleyip doğrudan geri çalmak için kullanılır.")
+            return "Audio stays on this Mac. Permission is used only to process sound and play it straight back."
         default:
-            return loc.t("Automatic mode reads now-playing details and chooses a fitting profile. You remain in control.",
-                         "Otomatik mod çalan parça bilgisini okuyup uygun profili seçer. Kontrol her zaman sende kalır.")
+            return "Automatic mode reads now-playing details and chooses a fitting profile. You remain in control."
         }
     }
 
@@ -198,9 +194,9 @@ struct PopoverView: View {
     /// Clear ON / BYPASS / OFF state indicator next to the title.
     private var statusPill: some View {
         let (label, color): (String, Color) = {
-            if !vm.userWantsEQ { return (loc.t("Off", "Kapalı"), .white.opacity(0.4)) }
-            if vm.isRunning { return (loc.t("On", "Açık"), Color(hex: 0x35C759)) }   // green = processing
-            return (loc.t("Bypass", "Bypass"), Color(hex: 0xFFB02E))                 // amber = on but not this device
+            if !vm.userWantsEQ { return ("Off", .white.opacity(0.4)) }
+            if vm.isRunning { return ("On", Color(hex: 0x35C759)) }   // green = processing
+            return ("Bypass", Color(hex: 0xFFB02E))                   // amber = on but not this device
         }()
         return HStack(spacing: 4) {
             Circle().fill(color).frame(width: 6, height: 6)
@@ -236,7 +232,7 @@ struct PopoverView: View {
         HStack(spacing: 12) {
             artworkThumb
             VStack(alignment: .leading, spacing: 3) {
-                Text(vm.nowTitle.isEmpty ? loc.t("Not playing", "Çalmıyor") : vm.nowTitle)
+                Text(vm.nowTitle.isEmpty ? "Not playing" : vm.nowTitle)
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
@@ -318,7 +314,7 @@ struct PopoverView: View {
     private var curvePanel: some View {
         VStack(spacing: 8) {
             HStack {
-                Label(loc.t("Sound profile", "Ses profili"), systemImage: "waveform.path.ecg")
+                Label("Sound profile", systemImage: "waveform.path.ecg")
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.62))
                 Spacer()
@@ -394,7 +390,7 @@ struct PopoverView: View {
 
     private var statusWord: String {
         if vm.bypassReason != nil { return "BYPASS" }
-        return vm.isRunning ? loc.t("ACTIVE", "AKTİF") : loc.t("READY", "HAZIR")
+        return vm.isRunning ? "ACTIVE" : "READY"
     }
 
     private func spectrumPath(in size: CGSize) -> Path {
@@ -454,10 +450,10 @@ struct PopoverView: View {
             }
             .frame(width: 32, height: 32)
             VStack(alignment: .leading, spacing: 1) {
-                Text(loc.t("Automatic Preset", "Otomatik Preset"))
+                Text("Automatic Preset")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white)
-                Text(vm.autoOn ? detectionShort : loc.t("off", "kapalı"))
+                Text(vm.autoOn ? detectionShort : "off")
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundStyle(.white.opacity(0.5))
                     .lineLimit(1).truncationMode(.tail)
@@ -476,28 +472,28 @@ struct PopoverView: View {
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(.white.opacity(0.07), lineWidth: 0.7))
     }
 
-    /// Auto-toggle subtitle, composed from structured detection state and localized here
+    /// Auto-toggle subtitle, composed from structured detection state
     /// (never parsed out of a pre-rendered string).
     private var detectionShort: String {
         switch vm.detectionStatus {
         case .idle:
             return ""
         case .noSource:
-            return loc.t("No audio source", "Ses kaynağı yok")
+            return "No audio source"
         case .unreadable:
             let app = vm.detectionSourceApp.isEmpty ? "" : vm.detectionSourceApp + " — "
             if vm.detectionSourceKind == .analyzed {
-                return app + "\(vm.presetDisplayName) · " + loc.t("audio analysis", "ses analizi")
+                return app + "\(vm.presetDisplayName) · audio analysis"
             }
             if vm.detectionSourceKind == .analyzing {
-                return app + loc.t("analyzing audio…", "ses analiz ediliyor…")
+                return app + "analyzing audio…"
             }
-            return app + loc.t("track couldn't be read (Automation permission?)", "şarkı okunamadı (Otomasyon izni?)")
+            return app + "track couldn't be read (Automation permission?)"
         case .playing:
             var s = vm.detectionSourceApp.isEmpty ? "" : "\(vm.detectionSourceApp): "
             s += vm.nowArtist.isEmpty ? vm.nowTitle : "\(vm.nowArtist) — \(vm.nowTitle)"
             if vm.detectionSourceKind == .analyzing {
-                s += " · " + loc.t("analyzing…", "analiz…")
+                s += " · analyzing…"
             }
             return s
         }
@@ -524,13 +520,12 @@ struct PopoverView: View {
                         if vm.mixFixerOn && vm.isRunning && !vm.mixFixerPausedForNonMusic && !vm.mixFixerSilent {
                             let isLocked = vm.mixFixerLockState == "locked"
                             let pillText: String = {
-                                if isLocked { return loc.t("Locked", "Kilitli") }
+                                if isLocked { return "Locked" }
                                 let p = min(vm.mixFixerLockProgress, MixFixerEngine.maxLockWindows)
                                 if p > 0 {
-                                    return loc.t("Locking \(p)/\(MixFixerEngine.maxLockWindows)",
-                                                 "Kilitleniyor \(p)/\(MixFixerEngine.maxLockWindows)")
+                                    return "Locking \(p)/\(MixFixerEngine.maxLockWindows)"
                                 }
-                                return loc.t("Locking", "Kilitleniyor")
+                                return "Locking"
                             }()
                             Text(pillText)
                                 .font(.system(size: 8.5, weight: .bold))
@@ -562,7 +557,7 @@ struct PopoverView: View {
             if vm.mixFixerOn {
                 // Strength slider (scales predicted gains before ±3.5 dB live safety clamp)
                 HStack(spacing: 8) {
-                    Text(loc.t("Strength", "Güç"))
+                    Text("Strength")
                         .font(.system(size: 9.5, weight: .medium))
                         .foregroundStyle(.white.opacity(0.62))
                     Slider(
@@ -627,35 +622,34 @@ struct PopoverView: View {
 
     private var mixFixerSubtitle: String {
         if let err = vm.mixFixerError { return "Error: \(err)" }
-        if !vm.mixFixerOn { return loc.t("off · Solo CED-Mini (Track-Lock)", "kapalı · Tekil CED-Mini (Parça Kilidi)") }
-        if !vm.mixFixerLoaded { return loc.t("Loading CoreML model…", "CoreML modeli yükleniyor…") }
-        if !vm.isRunning { return loc.t("Ready (enable EQ to run)", "Hazır (EQ açıkken çalışır)") }
+        if !vm.mixFixerOn { return "off · Solo CED-Mini (Track-Lock)" }
+        if !vm.mixFixerLoaded { return "Loading CoreML model…" }
+        if !vm.isRunning { return "Ready (enable EQ to run)" }
         if vm.mixFixerPausedForNonMusic {
             if vm.mixFixerPausePresetName == EQPreset.voice.name {
-                return loc.t("Paused on Speech (music only)", "Konuşmada duraklatıldı (yalnızca müzik)")
+                return "Paused on Speech (music only)"
             }
-            return loc.t("Paused on Flat (EQ off)", "Düz modda duraklatıldı (EQ kapalı)")
+            return "Paused on Flat (EQ off)"
         }
         if vm.mixFixerSilent {
             if vm.mixFixerLockState == "flushing" {
-                return loc.t("Waiting for fresh track audio…", "Yeni parça sesi bekleniyor…")
+                return "Waiting for fresh track audio…"
             }
-            return loc.t("Listening (standby / silent)", "Dinleniyor (sessiz)")
+            return "Listening (standby / silent)"
         }
         let lo = Double(vm.mixFixerGainsDB.min() ?? 0)
         let hi = Double(vm.mixFixerGainsDB.max() ?? 0)
         let stateLabel: String
         switch vm.mixFixerLockState {
         case "locked":
-            stateLabel = loc.t("Locked", "Kilitli")
+            stateLabel = "Locked"
         case "converging":
             let p = min(vm.mixFixerLockProgress, MixFixerEngine.maxLockWindows)
             stateLabel = p > 0
-                ? loc.t("Locking \(p)/\(MixFixerEngine.maxLockWindows)",
-                        "Kilitleniyor \(p)/\(MixFixerEngine.maxLockWindows)")
-                : loc.t("Locking", "Kilitleniyor")
+                ? "Locking \(p)/\(MixFixerEngine.maxLockWindows)"
+                : "Locking"
         default:
-            stateLabel = loc.t("Flushing", "Sıfırlanıyor")
+            stateLabel = "Flushing"
         }
         return String(format: "CED-Mini · %@ · %+.1f / %+.1f dB", stateLabel, hi, lo)
     }
@@ -679,7 +673,7 @@ struct PopoverView: View {
         let active = preset.name == vm.presetName && (!vm.autoOn || vm.autoHasSource)
         let chipColor = Theme.family(forPresetName: preset.name)?.accent ?? Theme.idleAccent
         return Button { vm.onSelectPreset(preset.name) } label: {
-            Text(preset.displayName)
+            Text(preset.name)
                 .font(.system(size: 10, weight: active ? .bold : .semibold))
                 .foregroundStyle(active ? .black.opacity(0.88) : .white.opacity(0.9))
                 .padding(.horizontal, 12).padding(.vertical, 6)
@@ -717,8 +711,6 @@ struct PopoverView: View {
 
     private var settingsPanel: some View {
         VStack(spacing: 1) {
-            languageRow
-            Divider().overlay(.white.opacity(0.1)).padding(.vertical, 2)
             loudnessRow
             if vm.canAdjustXM5SealTrim {
                 Divider().overlay(.white.opacity(0.1)).padding(.vertical, 2)
@@ -730,14 +722,14 @@ struct PopoverView: View {
             }
             Divider().overlay(.white.opacity(0.1)).padding(.vertical, 2)
             settingsRow(icon: vm.spotifyConnected ? "checkmark.seal.fill" : "music.note.list",
-                        title: vm.spotifyConnected ? loc.t("Spotify Connected (pre-fetch)", "Spotify Bağlı (pre-fetch)")
-                                                   : loc.t("Connect with Spotify…", "Spotify ile Bağlan…"),
+                        title: vm.spotifyConnected ? "Spotify Connected (pre-fetch)"
+                                                   : "Connect with Spotify…",
                         tint: vm.spotifyConnected ? Color(hex: 0x1DB954) : .white,
                         action: vm.onConnectSpotify)
-            settingsRow(icon: "lock.shield", title: loc.t("Test automation permissions", "Otomasyon izinlerini test et"), action: vm.onTestAutomation)
-            settingsRow(icon: "play.rectangle", title: loc.t("Test YT Music access", "YT Music erişimini test et"), action: vm.onTestYTMusic)
+            settingsRow(icon: "lock.shield", title: "Test automation permissions", action: vm.onTestAutomation)
+            settingsRow(icon: "play.rectangle", title: "Test YT Music access", action: vm.onTestYTMusic)
             settingsRow(icon: "questionmark.circle",
-                        title: loc.t("Why this genre?", "Bu tür neden seçildi?"),
+                        title: "Why this genre?",
                         action: vm.onShowDetection)
             settingsRow(icon: "gauge.with.dots.needle.67percent",
                         title: String(
@@ -748,20 +740,18 @@ struct PopoverView: View {
                         action: vm.onOpenTelemetryLog)
             if vm.canPinTrack {
                 settingsRow(icon: vm.pinnedPresetName == nil ? "pin" : "pin.fill",
-                            title: vm.pinnedPresetName.map {
-                                loc.t("Pinned: \($0)", "Sabit: \($0)")
-                            } ?? loc.t("Pin this track…", "Bu parçayı sabitle…"),
+                            title: vm.pinnedPresetName.map { "Pinned: \($0)" } ?? "Pin this track…",
                             tint: vm.pinnedPresetName == nil ? .white : accent,
                             action: vm.onPinTrack)
             }
             settingsRow(icon: vm.loginEnabled ? "checkmark.circle.fill" : "power",
-                        title: loc.t("Launch at Login", "Açılışta Başlat"), tint: vm.loginEnabled ? accent : .white,
+                        title: "Launch at Login", tint: vm.loginEnabled ? accent : .white,
                         action: vm.onToggleLogin)
             Divider().overlay(.white.opacity(0.1)).padding(.vertical, 2)
-            settingsRow(icon: "hand.raised", title: loc.t("Privacy Policy", "Gizlilik Politikası"), action: vm.onOpenPrivacy)
-            settingsRow(icon: "doc.text", title: loc.t("Licenses & Credits", "Lisanslar ve Katkılar"), action: vm.onOpenLicenses)
+            settingsRow(icon: "hand.raised", title: "Privacy Policy", action: vm.onOpenPrivacy)
+            settingsRow(icon: "doc.text", title: "Licenses & Credits", action: vm.onOpenLicenses)
             Divider().overlay(.white.opacity(0.1)).padding(.vertical, 2)
-            settingsRow(icon: "xmark.circle", title: loc.t("Quit", "Çıkış"), tint: Color(hex: 0xFF6B6B), action: vm.onQuit)
+            settingsRow(icon: "xmark.circle", title: "Quit", tint: Color(hex: 0xFF6B6B), action: vm.onQuit)
         }
         .padding(7)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
@@ -777,7 +767,7 @@ struct PopoverView: View {
                 .foregroundStyle(vm.loudnessOn ? accent : .white)
                 .frame(width: 16)
             VStack(alignment: .leading, spacing: 1) {
-                Text(loc.t("Loudness compensation", "Ses seviyesi telafisi"))
+                Text("Loudness compensation")
                     .font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.95))
                 Text(loudnessDetail)
                     .font(.system(size: 9)).foregroundStyle(.white.opacity(0.45))
@@ -791,13 +781,13 @@ struct PopoverView: View {
     }
 
     private var loudnessDetail: String {
-        if !vm.loudnessOn { return loc.t("Off", "Kapalı") }
-        if !vm.loudnessAvailable { return loc.t("Headphone jack (Sony XM5) only", "Yalnızca kulaklık jakında (Sony XM5)") }
+        if !vm.loudnessOn { return "Off" }
+        if !vm.loudnessAvailable { return "Headphone jack (Sony XM5) only" }
         if vm.loudnessLowDB < 0.05 && vm.loudnessHighDB < 0.05 {
-            return loc.t("Not needed at this volume", "Bu ses seviyesinde gerekmiyor")
+            return "Not needed at this volume"
         }
         let low = String(format: "%+.1f", vm.loudnessLowDB), high = String(format: "%+.1f", vm.loudnessHighDB)
-        return loc.t("Bass \(low) dB · treble \(high) dB", "Bas \(low) dB · tiz \(high) dB")
+        return "Bass \(low) dB · treble \(high) dB"
     }
 
     /// Persistent 1-slider Sony WH-1000XM5 fit/seal low-shelf trim (-3.0 to +4.0 dB @ 105 Hz)
@@ -810,9 +800,9 @@ struct PopoverView: View {
                     .foregroundStyle(abs(vm.xm5SealTrimDB) >= 0.05 ? accent : .white)
                     .frame(width: 16)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(loc.t("XM5 Fit / Seal Trim", "XM5 Conta / Bas Ayarı"))
+                    Text("XM5 Fit / Seal Trim")
                         .font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.95))
-                    Text(loc.t("105 Hz low shelf (-3 to +4 dB)", "105 Hz alt raf (-3 ile +4 dB)"))
+                    Text("105 Hz low shelf (-3 to +4 dB)")
                         .font(.system(size: 9)).foregroundStyle(.white.opacity(0.45))
                         .lineLimit(1).truncationMode(.tail)
                 }
@@ -856,10 +846,10 @@ struct PopoverView: View {
                 .foregroundStyle(vm.currentOutputAllowed ? accent : .white)
                 .frame(width: 16)
             VStack(alignment: .leading, spacing: 1) {
-                Text(loc.t("EQ on this output", "Bu çıkışta EQ"))
+                Text("EQ on this output")
                     .font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.95))
                 Text(vm.currentOutputAllowed
-                     ? loc.t("Desktop-speaker correction + genre presets", "Masa hoparlörü düzeltmesi + tür presetleri")
+                     ? "Desktop-speaker correction + genre presets"
                      : vm.outputName)
                     .font(.system(size: 9)).foregroundStyle(.white.opacity(0.45))
                     .lineLimit(1).truncationMode(.tail)
@@ -868,27 +858,6 @@ struct PopoverView: View {
             Toggle("", isOn: Binding(get: { vm.currentOutputAllowed },
                                      set: { _ in vm.onToggleCurrentOutput() }))
                 .labelsHidden().toggleStyle(.switch).tint(accent).scaleEffect(0.8)
-        }
-        .padding(.horizontal, 8).padding(.vertical, 5)
-    }
-
-    /// Language selector: English (default) / Türkçe.
-    private var languageRow: some View {
-        HStack(spacing: 9) {
-            Image(systemName: "globe").font(.system(size: 11)).foregroundStyle(.white).frame(width: 16)
-            Text(loc.t("Language", "Dil")).font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.95))
-            Spacer()
-            ForEach(AppLanguage.allCases, id: \.self) { lang in
-                let selected = loc.lang == lang
-                Button { vm.onSetLanguage(lang) } label: {
-                    Text(lang == .en ? "EN" : "TR")
-                        .font(.system(size: 10, weight: selected ? .bold : .medium))
-                        .foregroundStyle(selected ? .black.opacity(0.88) : .white.opacity(0.8))
-                        .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(Capsule().fill(selected ? AnyShapeStyle(accent) : AnyShapeStyle(.white.opacity(0.12))))
-                }
-                .buttonStyle(.plain)
-            }
         }
         .padding(.horizontal, 8).padding(.vertical, 5)
     }

@@ -14,15 +14,15 @@ enum CoreAudioError: LocalizedError {
         case .osStatus(let s, let msg):
             return "\(msg) (OSStatus: \(s))"
         case .noDefaultDevice:
-            return "Varsayılan ses çıkış cihazı bulunamadı."
+            return "Default audio output device not found."
         case .invalidProcessID:
-            return "Kendi işlem kimliği Core Audio'dan çözümlenemedi (kAudioObjectUnknown)."
+            return "Could not resolve own process ID from Core Audio (kAudioObjectUnknown)."
         case .deviceNotAlive:
-            return "Aggregate ses cihazı zaman aşımında hazır olmadı."
+            return "Aggregate audio device did not become ready before timeout."
         case .missingAudioUnit:
-            return "AVAudioEngine çıkış ses birimi bulunamadı."
+            return "AVAudioEngine output audio unit not found."
         case .invalidAudioFormat:
-            return "Geçersiz ses akış formatı."
+            return "Invalid audio stream format."
         }
     }
 }
@@ -44,7 +44,7 @@ func getDefaultOutputDeviceID() throws -> AudioObjectID {
             AudioObjectID(kAudioObjectSystemObject), &address,
             0, nil, &size, &deviceID
         ),
-        "Default output device sorgulanamadı"
+        "Failed to query default output device"
     )
     guard deviceID != kAudioObjectUnknown else { throw CoreAudioError.noDefaultDevice }
     return deviceID
@@ -69,17 +69,17 @@ private func copyDeviceCFStringProperty(
         )
     }
     guard let result = cfString?.takeRetainedValue() else {
-        throw CoreAudioError.osStatus(noErr, label + " (boş döndü)")
+        throw CoreAudioError.osStatus(noErr, label + " (returned empty)")
     }
     return result as String
 }
 
 func getDeviceUID(_ deviceID: AudioObjectID) throws -> String {
-    try copyDeviceCFStringProperty(deviceID, selector: kAudioDevicePropertyDeviceUID, label: "Cihaz UID alınamadı")
+    try copyDeviceCFStringProperty(deviceID, selector: kAudioDevicePropertyDeviceUID, label: "Failed to get device UID")
 }
 
 func getDeviceName(_ deviceID: AudioObjectID) throws -> String {
-    try copyDeviceCFStringProperty(deviceID, selector: kAudioDevicePropertyDeviceNameCFString, label: "Cihaz adı alınamadı")
+    try copyDeviceCFStringProperty(deviceID, selector: kAudioDevicePropertyDeviceNameCFString, label: "Failed to get device name")
 }
 
 /// Returns the number of input audio buffers exposed by `deviceID` via

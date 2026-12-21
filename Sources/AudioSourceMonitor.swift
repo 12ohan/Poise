@@ -40,7 +40,7 @@ enum AudioSourceMonitor {
     /// Returns the names of all currently-audio-producing apps for diagnostics.
     static func diagnosticReport() -> [String] {
         let pids = activeAudioOutputPIDs()
-        if pids.isEmpty { return ["(hiç ses kaynağı bulunamadı — Core Audio process listesi boş)"] }
+        if pids.isEmpty { return ["(no audio sources found — Core Audio process list is empty)"] }
         var lines: [String] = []
         for pid in pids {
             var info = "PID \(pid)"

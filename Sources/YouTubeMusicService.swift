@@ -71,28 +71,28 @@ enum YouTubeMusicService {
         return snap
     }
 
-    /// Diagnostic helper: returns a human-readable status for the "Test izinleri" menu.
+    /// Diagnostic helper: returns a human-readable status for the permissions test dialog.
     static func diagnose(browser: BrowserKind) async -> String {
         let script = buildAppleScript(for: browser, runningJS: injectedJS)
         switch await AppleScriptRunner.run(script) {
-        case .appNotRunning:           return L.t("• not running", "• çalışmıyor")
-        case .permissionDenied:        return L.t("⚠ no automation permission", "⚠ otomasyon izni yok")
+        case .appNotRunning:           return "• not running"
+        case .permissionDenied:        return "⚠ no automation permission"
         case .otherError(_, let msg):
             if msg.lowercased().contains("javascript") {
-                return L.t("⚠ JS-from-AppleEvents disabled (Developer menu)", "⚠ JS-from-AppleEvents kapalı (Developer menüsü)")
+                return "⚠ JS-from-AppleEvents disabled (Developer menu)"
             }
             return "✗ \(msg.prefix(50))"
         case .success(let raw):
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty                  { return L.t("• no music.youtube.com tab", "• music.youtube.com sekmesi yok") }
+            if trimmed.isEmpty                  { return "• no music.youtube.com tab" }
             if trimmed.hasPrefix("ERROR:")      { return "⚠ \(trimmed.prefix(60))" }
             if let data = trimmed.data(using: .utf8),
                let snap = try? JSONDecoder().decode(Snapshot.self, from: data) {
-                let cur = snap.current.map { "\($0.artist) — \($0.title)" } ?? L.t("(nothing playing)", "(hiç çalmıyor)")
-                let nxt = snap.next.map { L.t(" | next: ", " | sıradaki: ") + "\($0.artist) — \($0.title)" } ?? ""
+                let cur = snap.current.map { "\($0.artist) — \($0.title)" } ?? "(nothing playing)"
+                let nxt = snap.next.map { " | next: \($0.artist) — \($0.title)" } ?? ""
                 return "✓ \(cur)\(nxt)"
             }
-            return L.t("✗ JSON could not be parsed", "✗ JSON parse edilemedi")
+            return "✗ JSON could not be parsed"
         }
     }
 
@@ -167,7 +167,7 @@ enum YouTubeMusicService {
         // SIXTY seconds (the log shows it counting down "remaining = 7200 ticks"), and
         // `AppleScriptRunner` serialises every script on one queue — so a browser that is too
         // busy to answer promptly does not just lose one read, it wedges every following read
-        // behind it. That is what made the popover sit on "Çalmıyor" while music was plainly
+        // behind it. That is what made the popover sit on "Not playing" while music was plainly
         // playing: nothing was broken, the queue was stuck behind a busy Chrome. Failing fast
         // costs one poll; the next tick a second later simply tries again.
         if browser.isChromium {

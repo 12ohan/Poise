@@ -117,13 +117,11 @@ actor MusicBrainzService {
                       group.primaryType == "Album",
                       (group.secondaryTypes ?? []).isEmpty else { continue }
                 // The album has to be OUR artist's record, not one they are a guest on.
-                // Being credited somewhere on the recording is not enough: Şevval Sam sings
-                // on "Ben Seni Sevduğumi" as recorded by the British dub group Up, Bustle &
-                // Out, whose album `Istanbul's Secrets` is voted dub / electronic / reggae /
-                // trip hop — and that is what a Black Sea türkü was being EQ'd as. Her own
-                // albums are voted folk and arabesk; the search simply never reached them,
-                // because the higher-scoring recordings above it were all on a live album, a
-                // soundtrack and a compilation, each excluded by the filter above.
+                // Being credited somewhere on the recording is not enough: a guest vocal on
+                // another group's dub/electronic album would inherit that album's genres
+                // instead of the lead artist's own studio albums, especially when higher-
+                // scoring recordings on live albums, soundtracks, or compilations were
+                // skipped by the filter above.
                 let lead = (release.artistCredit ?? recording.artistCredit ?? []).first?.artist.name
                 guard let lead, artistNamesRoughlyMatch(lead, artist) else { continue }
                 return .found(group.id)

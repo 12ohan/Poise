@@ -87,8 +87,8 @@ final class SpotifyOAuthServer: Sendable {
                         let (code, returnedState) = Self.parseCodeAndState(from: rawRequest)
                         let success = code != nil && returnedState == expectedState
                         let body = success
-                            ? "<!doctype html><meta charset=utf-8><title>" + L.t("Connected", "Bağlandı") + "</title><body style='font:16px -apple-system;text-align:center;margin-top:80px;color:#1db954'>" + L.t("✓ Poise connected to Spotify.", "✓ Poise Spotify'a bağlandı.") + "<br><span style='color:#666;font-size:13px'>" + L.t("You can close this tab.", "Bu sekmeyi kapatabilirsin.") + "</span></body>"
-                            : "<!doctype html><meta charset=utf-8><title>" + L.t("Error", "Hata") + "</title><body style='font:16px -apple-system;text-align:center;margin-top:80px;color:#c00'>" + L.t("✗ Connection failed.", "✗ Bağlantı başarısız.") + "<br><span style='color:#666;font-size:13px'>" + L.t("Go back to Poise and try again.", "Poise'a geri dönüp tekrar dene.") + "</span></body>"
+                            ? "<!doctype html><meta charset=utf-8><title>Connected</title><body style='font:16px -apple-system;text-align:center;margin-top:80px;color:#1db954'>✓ Poise connected to Spotify.<br><span style='color:#666;font-size:13px'>You can close this tab.</span></body>"
+                            : "<!doctype html><meta charset=utf-8><title>Error</title><body style='font:16px -apple-system;text-align:center;margin-top:80px;color:#c00'>✗ Connection failed.<br><span style='color:#666;font-size:13px'>Go back to Poise and try again.</span></body>"
                         Self.sendHTTPResponse(status: "200 OK", body: body, on: conn) {
                             conn.cancel()
                             if let code, returnedState == expectedState {
@@ -176,9 +176,9 @@ final class SpotifyOAuthServer: Sendable {
         case cancelled
         var errorDescription: String? {
             switch self {
-            case .invalidCallback: return L.t("Invalid response from Spotify (state mismatch).", "Spotify'dan geçersiz yanıt geldi (state uyuşmuyor).")
-            case .timeout:         return L.t("Authorization took longer than 2 minutes and was cancelled.", "Yetkilendirme 2 dakikadan uzun sürdü, iptal edildi.")
-            case .cancelled:       return L.t("Authorization was cancelled.", "Yetkilendirme iptal edildi.")
+            case .invalidCallback: return "Invalid response from Spotify (state mismatch)."
+            case .timeout:         return "Authorization took longer than 2 minutes and was cancelled."
+            case .cancelled:       return "Authorization was cancelled."
             }
         }
     }

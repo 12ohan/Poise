@@ -42,14 +42,14 @@ struct EQBand: Codable, Equatable {
 }
 
 enum PresetCategory: String, CaseIterable {
-    case utility   = "Genel"
-    case bass      = "Bas ağırlıklı"
+    case utility   = "General"
+    case bass      = "Bass-heavy"
     case pop       = "Pop / Mainstream"
     case rock      = "Rock / Metal"
-    case acoustic  = "Akustik / Klasik"
-    case world     = "Latin / Dünya / Reggae"
+    case acoustic  = "Acoustic / Classical"
+    case world     = "Latin / World / Reggae"
     case ambient   = "Ambient / Indie"
-    case voice     = "Konuşma / Diyalog"
+    case voice     = "Speech / Dialogue"
 }
 
 struct EQPreset: Codable, Equatable, Identifiable {
@@ -269,11 +269,11 @@ extension EQPreset {
 
     // MARK: Utility
 
-    static let flat = EQPreset(name: "Düz (EQ kapalı)", category: .utility, bands: [])
+    static let flat = EQPreset(name: "Flat (EQ off)", category: .utility, bands: [])
 
     /// Pure measurement-derived correction. Goal: Chu II → Harman 2019v2 target.
     /// This is what the IEM "should" sound like according to controlled-listening research.
-    static let natural = chu("Chu II — Doğal (Harman)", .utility)
+    static let natural = chu("Sony XM5 — Natural (Harman)", .utility)
 
     // MARK: Bass-driven (baseline + sub-bass extension on top)
 
@@ -326,54 +326,10 @@ extension EQPreset {
 
     // MARK: Acoustic / Classical
 
-    static let acoustic = chu("Akustik / Folk / Country", .acoustic)
-    /// Local-build profile for Turkish arabesk, fantezi and Türk sanat müziği.
-    ///
-    /// The only genre delta in this file that is MEASURED rather than judged. Source: the
-    /// long-term average spectrum this app accumulates at the pre-EQ tap, 80 minutes across
-    /// Bülent Ersoy, Ebru Gündeş, Yıldız Tilbe, Kibariye, İbrahim Tatlıses, Murat Göğebakan
-    /// and Ferdi Özbeğen, compared against 909 minutes of everything else in the same
-    /// library (114 artists, speech excluded), both aligned over 200 Hz–5 kHz so only shape
-    /// is compared. Three differences came out, and the direction of each held for every
-    /// artist taken alone, not just for the pooled average:
-    ///
-    ///   • −4.3 dB at 150 Hz, deepening to −9 dB at 32 Hz (7 of 7 artists negative)
-    ///   • +1.55 dB peaking at 2032 Hz, 0.75 octave wide (6 of 7 positive)
-    ///   • −3.1 dB at 5 kHz and −1 to −2 dB above it (7 of 7 negative)
-    ///
-    /// What that licenses, and what it does not:
-    ///
-    /// The presence excess is the one worth correcting, and the previous version of this
-    /// preset had it exactly backwards — it BOOSTED 1.8 kHz by +1 dB, adding to a band this
-    /// repertoire already oversupplies. It matters because the Harman target in the baseline
-    /// lifts the same region: an ornamented, strained, high vocal sitting on a presence lift
-    /// is what makes a long listen tiring. The cut neutralises the systematic excess and no
-    /// more.
-    ///
-    /// The low end is only PARTLY fillable. Below ~80 Hz the content is not thin, it is
-    /// absent — analog, cassette-era masters — and a boost there would lift rumble and eat
-    /// headroom for nothing, so the band sits at 150 Hz where there really is material to
-    /// lift and reaches just +0.2 dB at 50 Hz. +1.5 dB is about a third of the measured
-    /// deficit on purpose: a genre is allowed to sound like itself, and flattening every
-    /// genre onto the library average would be a different mistake.
-    ///
-    /// Nothing above 4 kHz. The old −0.8 dB at 4.5 kHz was meant to soften glare, but the
-    /// measurement says this material is already the DULLEST thing in the library up there;
-    /// cutting made a thin region thinner. Nor is it boosted: these masters carry tape hiss,
-    /// and lifting the octave the hiss lives in buys air at its expense.
-    ///
-    /// Caveats this is worth trimming by ear against: the spectrum is of the SOURCE, not of
-    /// the headphone, so it says the repertoire differs, not that the transducer is wrong;
-    /// the reference is his own library, which leans on loud modern masters; and 7 artists
-    /// is enough to establish a direction, not a precise gain. Harsh → 2 kHz toward −2.5;
-    /// boxy → 150 Hz toward +0.5; still thin → 150 Hz toward +2.5, never lower in frequency.
-    static let arabesk = chu("Arabesk / Fantezi", .acoustic, delta: [
-        pk(150,  +1.5, q: 0.9),   // body, where the deficit is real AND there is content
-        pk(2000, -1.5, q: 1.6),   // measured presence excess, stacked on Harman's own lift
-    ])
+    static let acoustic = chu("Acoustic / Folk / Country", .acoustic)
     static let jazz     = chu("Jazz", .acoustic)
 
-    static let classical = chu("Klasik / Orkestral", .acoustic, delta: [
+    static let classical = chu("Classical / Orchestral", .acoustic, delta: [
         pk(40, +1.5, q: 0.7),    // orchestral low extension
     ])
 
@@ -391,31 +347,11 @@ extension EQPreset {
         pk(80, +2.0, q: 0.7),
     ])
 
-    static let world = chu("Dünya Müziği", .world)
-
-    /// Anatolian folk led by the bağlama — bozlak and uzun hava (Neşet Ertaş, Muharrem
-    /// Ertaş, Hacı Taşan) and türkü generally.
-    ///
-    /// Engineering judgment, NOT a measurement, and cuts-first on purpose. Three things are
-    /// true of this material and all three point the same way:
-    ///   • The recordings are mostly analog, 1960s–90s. There is almost nothing below
-    ///     ~80 Hz to lift, and plenty of tape hiss above ~6 kHz that must not be lifted.
-    ///   • The bozlak voice is a high, strained, declamatory delivery whose energy piles
-    ///     into 2–3.5 kHz — exactly where the Harman target already puts a presence lift.
-    ///     The two stack, and that stacking is what makes a long listen tiring.
-    ///   • The bağlama's tezene (pick) attack sits in that same region as the hiss.
-    /// So: a little body where the material is genuinely thin, small cuts where it is hot.
-    /// This is a starting point meant to be trimmed by ear (harsh → 2.8 kHz toward −2.5;
-    /// dull → toward −0.5; thin → 250 Hz toward +2), not a finished measurement.
-    static let turkishFolk = chu("Halk / Bozlak / Muğam", .world, delta: [
-        pk(250,  +1.0, q: 0.8),   // bağlama body / chest voice — the bottom octaves are empty
-        pk(2800, -1.5, q: 1.0),   // strained-vocal shout band, stacked on Harman's presence lift
-        pk(7000, -1.5, q: 1.2),   // cassette-era hiss and tezene edge
-    ])
+    static let world = chu("World Music", .world)
 
     // MARK: Ambient / Indie
 
-    static let indie = chu("Indie / Alternatif", .ambient, delta: [
+    static let indie = chu("Indie / Alternative", .ambient, delta: [
         pk(80, +0.5, q: 0.7),
     ])
 
@@ -431,7 +367,7 @@ extension EQPreset {
     //   - lift vocal presence band (2-3 kHz)
     //   - kill sibilance harshness (8 kHz, 12 kHz)
     static let voice = EQPreset(
-        name: "Vokal / Diyalog / Podcast",
+        name: "Vocal / Dialogue / Podcast",
         category: .voice,
         bands: [
             pk(150,   -1.5, q: 0.7),
@@ -455,40 +391,10 @@ extension EQPreset {
         // Acoustic
         .acoustic, .jazz, .classical, .blues,
         // World
-        .latin, .reggae, .world, .turkishFolk,
+        .latin, .reggae, .world,
         // Ambient
         .indie, .ambient,
         // Voice
         .voice,
-    ]
-
-    // MARK: Localized display name
-
-    /// `.name` is the immutable stable identity key (persisted, matched, and themed by it,
-    /// so it must never change). `displayName` is the localized label shown in the UI —
-    /// English by default, Turkish when the user selects it. The `.name` values themselves
-    /// ARE the Turkish strings, so Turkish returns `.name`; only English needs a lookup.
-    var displayName: String { Self.displayName(forName: name) }
-
-    static func displayName(forName name: String) -> String {
-        if L.lang == .en {
-            return enDisplayNames[name] ?? name
-        }
-        return trDisplayNames[name] ?? name
-    }
-
-    private static let trDisplayNames: [String: String] = [
-        "Chu II — Doğal (Harman)":   "Sony XM5 — Doğal (Harman)",
-    ]
-
-    private static let enDisplayNames: [String: String] = [
-        "Düz (EQ kapalı)":           "Flat (EQ off)",
-        "Chu II — Doğal (Harman)":   "Sony XM5 — Natural (Harman)",
-        "Akustik / Folk / Country":  "Acoustic / Folk / Country",
-        "Klasik / Orkestral":        "Classical / Orchestral",
-        "Dünya Müziği":              "World Music",
-        "Halk / Bozlak / Muğam":     "Anatolian & Caucasian Folk",
-        "Indie / Alternatif":        "Indie / Alternative",
-        "Vokal / Diyalog / Podcast": "Vocal / Dialogue / Podcast",
     ]
 }

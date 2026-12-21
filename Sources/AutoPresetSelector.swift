@@ -39,8 +39,7 @@ final class AutoPresetSelector {
     private(set) var lastDetection: String = "—"
     private(set) var lastArtworkURL: String?
 
-    // Structured detection state — the source of truth for the UI (the view localizes it).
-    // Replaces parsing the Turkish `lastDetection` display string.
+    // Structured detection state — the source of truth for the UI.
     private(set) var lastArtist: String?
     private(set) var lastTitle: String?
     private(set) var lastSourceApp: String?          // "YT Music (Chrome)", "Spotify", "Apple Music" …
@@ -180,13 +179,7 @@ final class AutoPresetSelector {
         // 0. A pin is the user's own answer for this exact track, so it outranks everything
         //    below it — including a genre hint the player supplied.
         if let pinned = PinnedPresets.preset(artist: artist, title: title) {
-            return (pinned, "[\(L.t("pinned", "sabit")) \u{2605}]")
-        }
-        if Self.isKnownArabeskArtist(artist) {
-            return (.arabesk, "[Arabesk]")
-        }
-        if Self.isKnownFolkArtist(artist) {
-            return (.turkishFolk, "[\(L.t("folk artist", "halk sanatçısı"))]")
+            return (pinned, "[pinned \u{2605}]")
         }
         if let g = genreHint, !g.isEmpty, let preset = mapGenreToPreset(g) {
             return (preset, "[\(g)]")
@@ -196,7 +189,7 @@ final class AutoPresetSelector {
         //    holds the performer, who is usually in no catalog at all, while the title states
         //    exactly what the piece is.
         if Self.looksLikeClassicalWork(title) {
-            return (.classical, "[\(L.t("classical work", "klasik eser")) ♯]")
+            return (.classical, "[classical work ♯]")
         }
         // 2. Resolve the reported (artist, title). Skipped when there is no artist to look
         //    up — a Safari Web App gives a title only, and an artist search on an empty
@@ -296,7 +289,7 @@ final class AutoPresetSelector {
         if trustedSourceFailed { return .unavailable }
         if let hit = await genreLookup.lookup(artist: artist, title: title),
            artistNamesRoughlyMatch(hit.matchedArtist, artist) {
-            // Apple's storefront taxonomy returns "World"/"Worldwide" for many Turkish
+            // Apple's storefront taxonomy returns "World"/"Worldwide" for many regional
             // releases. That is a broad sales category, not a usable musical genre.
             let normalizedGenre = hit.genre.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if normalizedGenre == "world" || normalizedGenre == "worldwide"
@@ -309,79 +302,6 @@ final class AutoPresetSelector {
         }
         return .noData
     }
-
-    /// Normalizes a Turkish or Azerbaijani name to a bare ASCII-ish key.
-    ///
-    /// Foundation's diacritic folding handles ş/ç/ğ/ö/ü but NOT the two letters that are
-    /// their own characters rather than a base plus a mark: dotless `ı` and Azerbaijani
-    /// schwa `ə`. Both have to be mapped by hand — and until this was written the arabesk
-    /// list below silently failed on exactly those names, because "İbrahim Tatlıses"
-    /// normalized to "ibrahimtatlıses" while the list said "ibrahimtatlises". Two of its
-    /// eleven entries could never match.
-    private static func turkicNameKey(_ name: String) -> String {
-        name
-            .replacingOccurrences(of: "ı", with: "i")
-            .replacingOccurrences(of: "I", with: "i")
-            .replacingOccurrences(of: "\u{0130}", with: "i")   // İ — capital i WITH dot above
-            .replacingOccurrences(of: "ə", with: "e")
-            .replacingOccurrences(of: "Ə", with: "e")
-            // en_US_POSIX, NOT tr_TR. Turkish case rules fold "İ" to the DOTLESS "ı", and by
-            // then the replacements above have already run, so the key came out "ıbrahim…"
-            // and missed the list entry it was written for. The Turkish letters are handled
-            // by hand precisely because no locale does it the way a lookup key needs.
-            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
-            .lowercased()
-            .unicodeScalars
-            .filter { CharacterSet.alphanumerics.contains($0) }
-            .map(String.init)
-            .joined()
-    }
-
-    /// Apple commonly files classic Turkish arabesk/fantezi under the generic
-    /// "Worldwide" storefront bucket. Keep a small, explicit local correction list
-    /// rather than pretending every Turkish artist belongs to the same genre.
-    private static func isKnownArabeskArtist(_ artist: String) -> Bool {
-        knownArabeskArtists.contains(turkicNameKey(artist))
-    }
-
-    /// Anatolian and Caucasian folk singers the catalogs get wrong in a way no keyword can
-    /// reach: Apple files "Evlərinin önü yonca" — an Azerbaijani xalq mahnısı — under
-    /// **Pop**, with the artist name matching exactly, so the verification that normally
-    /// rejects bad hits passes it through. MusicBrainz simply has no entry for many of them.
-    /// When the catalog is not merely thin but confidently wrong, a name is the only
-    /// signal left. Deliberately a short list of artists actually listened to here, not an
-    /// attempt at a taxonomy.
-    private static func isKnownFolkArtist(_ artist: String) -> Bool {
-        knownFolkArtists.contains(turkicNameKey(artist))
-    }
-
-    private static let knownFolkArtists: Set<String> = [
-        "nesetertas",
-        "muharremertas",
-        "hacitasan",
-        "cetinakdeniz",
-        "asikveysel",
-        "nerminememmedova",
-        "sevvalsam",
-        "gulyanaqmemmedova",
-        "gulyazmemmedova",
-    ]
-
-    private static let knownArabeskArtists: Set<String> = [
-        "azerbulbul",
-        "bergen",
-        "bulentersoy",
-        "cengizkurtoglu",
-        "ferditayfur",
-        "gullu",
-        "hakantasiyan",
-        "ibrahimtatlises",
-        "kamuranakkor",
-        "kibariye",
-        "muratgogebakan",
-        "muslumgurses",
-        "orhangencebay",
-    ]
 
     /// True when a title carries an unambiguous classical-publishing marker. Classical
     /// uploads are the one case where the title is a better genre source than any catalog:
@@ -404,7 +324,7 @@ final class AutoPresetSelector {
             || has(#"\b[kd]\.\s*\d{1,4}\b"#)
         if opusOrCatalogue { return true }
 
-        let formWord = has(#"\b(symphony|sonata|concerto|nocturne|prelude|etude|étude|fugue|mazurka|polonaise|rhapsody|waltz|quartet|quintet|cantata|oratorio|requiem|senfoni|sonat|konçerto|noktürn|uvertür|overture)\b"#)
+        let formWord = has(#"\b(symphony|sonata|concerto|nocturne|prelude|etude|étude|fugue|mazurka|polonaise|rhapsody|waltz|quartet|quintet|cantata|oratorio|requiem|overture)\b"#)
         guard formWord else { return false }
         return has(#"\bno\.?\s*\d"#)
             || has(#"\bin\s+[a-h](\s*-?\s*(flat|sharp))?\s+(major|minor)\b"#)
@@ -414,7 +334,7 @@ final class AutoPresetSelector {
     ///
     /// Spaced separators (" - ", " – ", " — ") are tried first and are unambiguous. If none
     /// matches we fall back to a BARE dash, because plenty of uploads are titled
-    /// "KIVIRCIK ALİ-GÜL TÜKENDİ" with no spaces — without this the real artist is never
+    /// "Artist Name-Song Title" with no spaces — without this the real artist is never
     /// looked up and the track ends up misclassified by the audio fallback.
     ///
     /// The bare-dash pass is deliberately conservative, since dashes are also part of names
@@ -554,7 +474,7 @@ final class AutoPresetSelector {
                 if self.audio.activePreset == .voice {
                     self.applyIfChanged(.natural)
                 }
-                self.lastGenreLabelOverride = L.t("Genre uncertain", "Tür belirlenemedi")
+                self.lastGenreLabelOverride = "Genre uncertain"
                 self.lastSourceKind = .analyzed
                 self.lastDetection = "\(self.shortAppName(bundle)) [analysis uncertain] → \(self.audio.activePreset.name)"
             }
@@ -663,7 +583,7 @@ final class AutoPresetSelector {
             guard !Task.isCancelled, self.enabled, self.lastTrackIdentity == identity else { return }
             guard let r = result, r.isReliable else {
                 self.applyIfChanged(.natural)
-                self.lastGenreLabelOverride = L.t("Genre uncertain", "Tür belirlenemedi")
+                self.lastGenreLabelOverride = "Genre uncertain"
                 self.lastDetection = "\(prefix) [analysis uncertain] → \(EQPreset.natural.name)"
                 self.lastSourceKind = .analyzed
                 self.scheduleSpeechMonitor(identity: identity, resolvedPreset: .natural)
@@ -753,7 +673,7 @@ final class AutoPresetSelector {
                 scheduleSpeechMonitor(identity: identity, resolvedPreset: cached)
             } else {
                 markResolved(app: app, artist: current.artist, title: current.title, kind: .resolving)
-                lastDetection = "\(prefix) [aranıyor…]"
+                lastDetection = "\(prefix) [looking up…]"
                 onStatusChange?()
 
                 let resolved = await catalogPreset(artist: current.artist, title: current.title,
@@ -767,7 +687,7 @@ final class AutoPresetSelector {
                     markResolved(app: app, artist: current.artist, title: current.title, kind: kind)
                     scheduleSpeechMonitor(identity: identity, resolvedPreset: preset, isPinned: kind == .pinned)
                 } else {
-                    lastDetection = "\(prefix) [katalog yok · ses analizi…]"
+                    lastDetection = "\(prefix) [no catalog · analyzing audio…]"
                     markResolved(app: app, artist: current.artist, title: current.title, kind: .analyzing)
                     scheduleAudioClassification(identity: identity, displayPrefix: prefix,
                                                 allowVoice: false)
@@ -785,7 +705,7 @@ final class AutoPresetSelector {
             }
             onStatusChange?()
         } else {
-            let lookahead = nextTrackInfo.map { L.t("  ⤴ next: ", "  ⤴ sıradaki: ") + $0 } ?? ""
+            let lookahead = nextTrackInfo.map { "  ⤴ next: " + $0 } ?? ""
             let updated = "YT Music: \(current.artist) — \(current.title)\(lookahead)"
             if updated != lastDetection {
                 lastDetection = updated
@@ -841,7 +761,7 @@ final class AutoPresetSelector {
                 scheduleSpeechMonitor(identity: trackID, resolvedPreset: cached)
             } else {
                 markResolved(app: "Spotify", artist: item.primaryArtist, title: item.name, kind: .resolving)
-                lastDetection = "\(prefix) [aranıyor…]"
+                lastDetection = "\(prefix) [looking up…]"
                 onStatusChange?()
 
                 let resolved = await catalogPreset(artist: item.primaryArtist, title: item.name, genreHint: nil)
@@ -857,7 +777,7 @@ final class AutoPresetSelector {
                     scheduleSpeechMonitor(identity: trackID, resolvedPreset: preset, isPinned: kind == .pinned)
                 } else {
                     // 3. Catalog miss → defer to audio-content classification.
-                    lastDetection = "\(prefix) [katalog yok · ses analizi…]"
+                    lastDetection = "\(prefix) [no catalog · analyzing audio…]"
                     markResolved(app: "Spotify", artist: item.primaryArtist, title: item.name, kind: .analyzing)
                     scheduleAudioClassification(identity: trackID, displayPrefix: prefix,
                                                 allowVoice: false)
@@ -874,7 +794,7 @@ final class AutoPresetSelector {
             prefetchTask = Task { [weak self] in await self?.prefetchNext() }
         } else {
             // Same track — keep status fresh but don't churn.
-            let lookahead = nextTrackInfo.map { L.t("  ⤴ next: ", "  ⤴ sıradaki: ") + $0 } ?? ""
+            let lookahead = nextTrackInfo.map { "  ⤴ next: " + $0 } ?? ""
             let updated = "Spotify: \(item.primaryArtist) — \(item.name)\(lookahead)"
             if updated != lastDetection {
                 lastDetection = updated
@@ -947,7 +867,7 @@ final class AutoPresetSelector {
             let prefix = "\(app): \(track.artist) — \(track.title)"
 
             markResolved(app: app, artist: track.artist, title: track.title, kind: .resolving)
-            lastDetection = "\(prefix) [aranıyor…]"
+            lastDetection = "\(prefix) [looking up…]"
             onStatusChange?()
 
             fetchArtwork(artist: track.artist, title: track.title, identity: identity)
@@ -963,7 +883,7 @@ final class AutoPresetSelector {
                 markResolved(app: app, artist: track.artist, title: track.title, kind: kind)
                 scheduleSpeechMonitor(identity: identity, resolvedPreset: preset, isPinned: kind == .pinned)
             } else {
-                lastDetection = "\(prefix) [katalog yok · ses analizi…]"
+                lastDetection = "\(prefix) [no catalog · analyzing audio…]"
                 markResolved(app: app, artist: track.artist, title: track.title, kind: .analyzing)
                 scheduleAudioClassification(
                     identity: identity, displayPrefix: prefix,
@@ -981,7 +901,7 @@ final class AutoPresetSelector {
                     lastArtist = nil; lastTitle = nil
                     lastSourceKind = .analyzing
                     lastStatus = .unreadable
-                    lastDetection = "\(shortAppName(sourceBundle)) [ses analizi…]"
+                    lastDetection = "\(shortAppName(sourceBundle)) [analyzing audio…]"
                     forgetTrackIdentity()
                     scheduleUnreadableAudioClassification(for: sourceBundle, delaySeconds: 3.5)
                 } else if !externalBoundaryDetectorActive,
@@ -996,14 +916,14 @@ final class AutoPresetSelector {
             }
             cancelUnreadableClassification()
             let preset = mapBundleToPreset(sourceBundle)
-            lastDetection = "\(shortAppName(sourceBundle)) → \(preset.name)  ⚠ şarkı okunamadı (Otomasyon izni?)"
+            lastDetection = "\(shortAppName(sourceBundle)) → \(preset.name)  ⚠ track couldn't be read (Automation permission?)"
             applyIfChanged(preset)
             lastSourceApp = shortAppName(sourceBundle)
             lastArtist = nil; lastTitle = nil; lastSourceKind = nil; lastStatus = .unreadable
             forgetTrackIdentity()
         } else {
             cancelUnreadableClassification()
-            lastDetection = "Ses kaynağı yok"
+            lastDetection = "No audio source"
             lastSourceApp = nil; lastArtist = nil; lastTitle = nil
             lastSourceKind = nil; lastStatus = .noSource
             forgetTrackIdentity()
@@ -1026,12 +946,6 @@ final class AutoPresetSelector {
             audio.activePreset = preset
         }
     }
-
-    /// The curve for Turkish art music — arabesk, fantezi and Türk sanat müziği, which
-    /// share a production era, an ensemble and a vocal placement. Naming the choice once
-    /// keeps the two genre mappers from disagreeing, which is how a catalog "arabesk" tag
-    /// ended up on `.acoustic` while the artist list said `.arabesk`.
-    private static let arabeskPreset: EQPreset = .arabesk
 
     /// Returns nil when the string matches no rule. It used to answer `.pop` for anything
     /// unrecognised, which dressed a non-answer up as a confident one — and pop is not a
@@ -1083,16 +997,6 @@ final class AutoPresetSelector {
         // Jazz family — bossa nova, big band, swing
         if raw.contains("jazz") || raw.contains("bossa nova")
             || raw.contains("big band") || raw.contains("swing")             { return .jazz }
-        // Turkish art music, BEFORE the classical rule below, which would otherwise swallow
-        // it whole: MusicBrainz votes Türk sanat müziği as "turkish classical" and Apple's
-        // Turkish storefront files it as the bare word "Sanat". Neither is Western classical
-        // — this is urban art music for ud/kanun/kemençe with the same high, strained vocal
-        // arabesk has, so the orchestral low-end lift is precisely the wrong correction. The
-        // bare "Sanat" was matched by nothing at all, which is what handed Bülent Ersoy to
-        // the audio classifier, whose taxonomy cannot name this material and called it rap.
-        if raw.contains("arabesk") || raw.contains("fantezi")
-            || raw.contains("turkish classical") || raw.contains("türk sanat")
-            || raw.contains("sanat")                                    { return Self.arabeskPreset }
         // Classical / film score / video game music (all orchestral / cinematic).
         if raw.contains("classical") || raw.contains("orchestral")
             || raw.contains("opera") || raw.contains("symphony")
@@ -1101,13 +1005,6 @@ final class AutoPresetSelector {
             || raw.contains("video game")                                    { return .classical }
         // Blues
         if raw.contains("blues")                                             { return .blues }
-        // Anatolian folk — bozlak / uzun hava / türkü. iTunes labels the whole tradition
-        // simply "Halk", and MusicBrainz's only vote on Neşet Ertaş is "uzun hava", so both
-        // short forms have to match or the material falls through to a preset with no delta.
-        if raw.contains("uzun hava") || raw.contains("bozlak") || raw.contains("halk")
-            || raw.contains("türkü") || raw.contains("turku")
-            || raw.contains("mugham") || raw.contains("muğam") || raw.contains("aşıq")
-            || raw.contains("turkish folk") || raw.contains("azerbaijani folk") { return .turkishFolk }
         // Acoustic / Folk / Country / Singer-songwriter / Americana / Bluegrass
         if raw.contains("acoustic") || raw.contains("folk")
             || raw.contains("country") || raw.contains("singer-songwriter")
@@ -1119,12 +1016,10 @@ final class AutoPresetSelector {
             || raw.contains("downtempo") || raw.contains("trip-hop")
             || raw.contains("trip hop") || raw.contains("easy listening")
             || raw.contains("vaporwave") || raw.contains("chill")            { return .ambient }
-        // World / ethnic — incl. Turkish traditional genres, Celtic, Flamenco
+        // World / ethnic — Celtic, Flamenco, traditional
         if raw.contains("world") || raw.contains("ethnic")
             || raw.contains("worldbeat") || raw.contains("traditional")
-            || raw.contains("flamenco") || raw.contains("celtic")
-            || raw.contains("türk halk") || raw.contains("halk")
-            || raw.contains("türkü") || raw.contains("turkish folk")         { return .world }
+            || raw.contains("flamenco") || raw.contains("celtic")            { return .world }
         // Spoken / podcast / audiobook / comedy / children's content
         if raw.contains("spoken") || raw.contains("audiobook")
             || raw.contains("podcast") || raw.contains("comedy")
@@ -1155,25 +1050,12 @@ final class AutoPresetSelector {
         (.rock,      ["rock", "punk", "grunge", "emo", "shoegaze"]),
         (.indie,     ["indie", "alternative", "hyperpop"]),
         (.jazz,      ["jazz", "bossa", "swing", "big band", "bebop"]),
-        // Turkish art music, ahead of `.classical`: MusicBrainz's "turkish classical" is
-        // Türk sanat müziği, not Beethoven, and the generic rule below matches it on the
-        // word "classical" alone. Bülent Ersoy votes arabesk / fantezi / turkish classical,
-        // which used to split two-to-one across the wrong two families.
-        (AutoPresetSelector.arabeskPreset,
-                     ["arabesk", "fantezi", "turkish classical", "türk sanat", "sanat müziği", "sanat"]),
         (.classical, ["classical", "orchestral", "opera", "symphony", "chamber", "soundtrack", "score", "baroque"]),
         (.blues,     ["blues"]),
-        // Anatolian and Caucasian traditional repertoire. Mugham is Azerbaijani modal art
-        // music rather than Turkish folk, but it shares what the curve actually corrects:
-        // a high, ornamented, strained vocal, a plucked-string lead (tar/saz), and an
-        // analog-era catalogue. Split it out if it ever turns out to want its own curve.
-        (.turkishFolk, ["uzun hava", "bozlak", "türkü", "türk halk", "turkish folk", "halk müziği",
-                        "âşık", "asik", "mugham", "muğam", "xalq mahnı", "aşıq",
-                        "azerbaijani folk", "azeri folk"]),
         (.acoustic,  ["folk", "country", "acoustic", "singer-songwriter", "bluegrass", "americana"]),
         (.ambient,   ["ambient", "downtempo", "lo-fi", "lofi", "new age", "chillout", "chillwave", "trip hop", "trip-hop", "vaporwave", "drone"]),
         (.edm,       ["electronic", "techno", "house", "edm", "trance", "electro", "dance", "idm", "synthwave", "big room", "garage"]),
-        (.world,     ["world", "türk", "turkish", "arabesk", "flamenco", "celtic", "ethnic", "afrobeat", "fado", "balkan"]),
+        (.world,     ["world", "flamenco", "celtic", "ethnic", "afrobeat", "fado", "balkan"]),
         (.voice,     ["spoken word", "audiobook", "podcast", "comedy"]),
     ]
 
