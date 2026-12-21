@@ -14,7 +14,10 @@ import Foundation
 /// Two requests per artist (search → detail), cached. MusicBrainz requires a descriptive
 /// User-Agent and asks clients to stay ≤ ~1 req/s, which the throttle below honours.
 actor MusicBrainzService {
-    private static let userAgent = "Poise/1.0 ( https://github.com/12ohan/Poise )"
+    private static let userAgent: String = {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1"
+        return "Poise/\(version) ( https://github.com/12ohan/Poise )"
+    }()
     private static let base = "https://musicbrainz.org/ws/2"
 
     struct WeightedGenre { let name: String; let count: Int }
