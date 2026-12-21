@@ -1,7 +1,7 @@
 # Poise ML pipeline — audio-content genre classifier
 
 Offline pipeline that produces the catalog-independent genre classifier Poise uses
-when Spotify/iTunes lookup fails (obscure tracks not in any catalog).
+when MusicBrainz/iTunes catalog lookup fails (obscure tracks not in any catalog) or the active source cannot be read.
 
 ## What it produces (already bundled into the app under `../Resources/`)
 
@@ -47,7 +47,7 @@ python3 validate_mel.py   # verify mel recipe vs essentia (needs a test_16k.wav)
 ## Runtime flow (in the app)
 
 `AutoPresetSelector` resolves a preset per track:
-1. Catalog (iTunes) with artist-name verification → instant
-2. On catalog miss → wait ~4.5s for clean current-track audio in the analysis ring →
-   `GenreClassifier` (this model) → preset family
-3. Default (pop) if all else fails
+1. **MusicBrainz** (primary) — community artist/album genre votes
+2. **iTunes Search API** (fallback) — primary genre verified against the artist name
+3. **On-device Discogs-EffNet + SoundAnalysis** (catalog miss / unreadable source) — wait ~4.5s for clean current-track audio in the analysis ring → `GenreClassifier` (this model) → preset family
+4. **Sony XM5 — Natural (Harman)** fallback if all sources miss

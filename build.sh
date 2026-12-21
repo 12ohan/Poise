@@ -20,8 +20,8 @@ mkdir -p "$APP_BUNDLE/Contents/Resources"
 
 cp Info.plist "$APP_BUNDLE/Contents/Info.plist"
 
-# Bundle ML resources: CoreML models (solo Pure-FP32 MixFixer_ced_mini_44k; ced_tiny dropped),
-# mel filterbank, style labels, self-test vectors.
+# Bundle ML resources and license/attribution notices: CoreML models, mel filterbank,
+# style labels, self-test vectors, and MIT / CC BY-NC-SA 4.0 notices.
 RES="$APP_BUNDLE/Contents/Resources"
 [ -f Resources/AppIcon.icns ]                  && cp Resources/AppIcon.icns "$RES/"
 [ -d Resources/DiscogsEffNet.mlmodelc ]        && cp -R Resources/DiscogsEffNet.mlmodelc "$RES/"
@@ -30,6 +30,9 @@ RES="$APP_BUNDLE/Contents/Resources"
 [ -f Resources/discogs_styles.txt ]            && cp Resources/discogs_styles.txt "$RES/"
 [ -f Resources/selftest_input.f32 ]            && cp Resources/selftest_input.f32 "$RES/"
 [ -f Resources/selftest_mel.f32 ]              && cp Resources/selftest_mel.f32 "$RES/"
+[ -f Resources/DiscogsEffNet.LICENSE.txt ]     && cp Resources/DiscogsEffNet.LICENSE.txt "$RES/"
+[ -f THIRD-PARTY.md ]                          && cp THIRD-PARTY.md "$RES/"
+[ -f LICENSE ]                                 && cp LICENSE "$RES/"
 
 if [[ -z "${SDK_PATH:-}" ]]; then
     if [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]]; then

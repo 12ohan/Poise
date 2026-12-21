@@ -21,13 +21,13 @@ enum PinnedPresets {
         UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String] ?? [:]
     }
 
-    static func presetName(artist: String, title: String) -> String? {
-        all()[key(artist: artist, title: title)]
+    static func preset(artist: String, title: String) -> EQPreset? {
+        guard let name = all()[key(artist: artist, title: title)] else { return nil }
+        return EQPreset.builtIn.first { $0.name == name }
     }
 
-    static func preset(artist: String, title: String) -> EQPreset? {
-        guard let name = presetName(artist: artist, title: title) else { return nil }
-        return EQPreset.builtIn.first { $0.name == name }
+    static func presetName(artist: String, title: String) -> String? {
+        preset(artist: artist, title: title)?.name
     }
 
     /// Pins `presetName`; passing nil removes the pin.

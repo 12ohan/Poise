@@ -555,7 +555,7 @@ struct PopoverView: View {
             }
 
             if vm.mixFixerOn {
-                // Strength slider (scales predicted gains before ±3.5 dB live safety clamp)
+                // Strength slider (clamps raw predicted gains to ±3.5 dB before scaling by strength)
                 HStack(spacing: 8) {
                     Text("Strength")
                         .font(.system(size: 9.5, weight: .medium))

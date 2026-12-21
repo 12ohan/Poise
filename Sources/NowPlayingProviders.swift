@@ -96,7 +96,7 @@ struct MusicProvider: NowPlayingProvider {
 
 /// Reads any browser tab whose URL points at YouTube,
 /// returns the page title for parsing. Generic across Chrome-derivatives.
-private func readBrowserTabTitle(bundleID: String, appName: String, useURLPredicate: Bool = true) async -> (url: String, title: String)? {
+private func readBrowserTabTitle(bundleID: String, appName: String, useURLPredicate: Bool = true) async -> String? {
     guard isAppRunning(bundleID: bundleID) else { return nil }
     // Chrome / Edge / Brave / Arc — all expose `URL` and `title` of `active tab` / `tabs`.
     // Prefer the ACTIVE tab when possible; fall back to scanning all tabs.
@@ -112,7 +112,7 @@ private func readBrowserTabTitle(bundleID: String, appName: String, useURLPredic
                     set activeURL to URL of active tab of front window
                     set activeTitle to title of active tab of front window
                     if (activeURL contains "youtube.com" or activeURL contains "youtu.be") then
-                        return activeURL & "‹|›" & activeTitle
+                        return activeTitle
                     end if
                 end if
                 -- Otherwise scan all tabs
@@ -120,7 +120,7 @@ private func readBrowserTabTitle(bundleID: String, appName: String, useURLPredic
                     repeat with t in tabs of w
                         set tabURL to URL of t
                         if (tabURL contains "youtube.com" or tabURL contains "youtu.be") then
-                            return tabURL & "‹|›" & (title of t)
+                            return title of t
                         end if
                     end repeat
                 end repeat
@@ -142,14 +142,14 @@ private func readBrowserTabTitle(bundleID: String, appName: String, useURLPredic
                     set u to URL of current tab of front window
                     set n to name of current tab of front window
                     if (u contains "youtube.com" or u contains "youtu.be") then
-                        return u & "‹|›" & n
+                        return n
                     end if
                 end if
                 repeat with w in windows
                     repeat with t in tabs of w
                         set u to URL of t
                         if (u contains "youtube.com" or u contains "youtu.be") then
-                            return u & "‹|›" & (name of t)
+                            return name of t
                         end if
                     end repeat
                 end repeat
@@ -163,15 +163,13 @@ private func readBrowserTabTitle(bundleID: String, appName: String, useURLPredic
     }
 
     guard let out = await AppleScriptRunner.runString(script), !out.isEmpty else { return nil }
-    let parts = out.components(separatedBy: "‹|›")
-    guard parts.count == 2 else { return nil }
-    return (url: parts[0], title: parts[1])
+    return out
 }
 
 struct ChromeProvider: NowPlayingProvider {
     let bundleID = "com.google.Chrome"
     func currentTrack() async -> NowPlayingTrack? {
-        guard let (_, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Google Chrome") else { return nil }
+        guard let title = await readBrowserTabTitle(bundleID: bundleID, appName: "Google Chrome") else { return nil }
         return parseYouTubeTitle(title: title, sourceBundle: bundleID)
     }
 }
@@ -179,7 +177,7 @@ struct ChromeProvider: NowPlayingProvider {
 struct ArcProvider: NowPlayingProvider {
     let bundleID = "company.thebrowser.Browser"
     func currentTrack() async -> NowPlayingTrack? {
-        guard let (_, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Arc") else { return nil }
+        guard let title = await readBrowserTabTitle(bundleID: bundleID, appName: "Arc") else { return nil }
         return parseYouTubeTitle(title: title, sourceBundle: bundleID)
     }
 }
@@ -187,7 +185,7 @@ struct ArcProvider: NowPlayingProvider {
 struct BraveProvider: NowPlayingProvider {
     let bundleID = "com.brave.Browser"
     func currentTrack() async -> NowPlayingTrack? {
-        guard let (_, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Brave Browser") else { return nil }
+        guard let title = await readBrowserTabTitle(bundleID: bundleID, appName: "Brave Browser") else { return nil }
         return parseYouTubeTitle(title: title, sourceBundle: bundleID)
     }
 }
@@ -195,7 +193,7 @@ struct BraveProvider: NowPlayingProvider {
 struct EdgeProvider: NowPlayingProvider {
     let bundleID = "com.microsoft.edgemac"
     func currentTrack() async -> NowPlayingTrack? {
-        guard let (_, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Microsoft Edge") else { return nil }
+        guard let title = await readBrowserTabTitle(bundleID: bundleID, appName: "Microsoft Edge") else { return nil }
         return parseYouTubeTitle(title: title, sourceBundle: bundleID)
     }
 }
@@ -203,7 +201,7 @@ struct EdgeProvider: NowPlayingProvider {
 struct SafariProvider: NowPlayingProvider {
     let bundleID = "com.apple.Safari"
     func currentTrack() async -> NowPlayingTrack? {
-        guard let (_, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Safari", useURLPredicate: false) else { return nil }
+        guard let title = await readBrowserTabTitle(bundleID: bundleID, appName: "Safari", useURLPredicate: false) else { return nil }
         return parseYouTubeTitle(title: title, sourceBundle: bundleID)
     }
 }

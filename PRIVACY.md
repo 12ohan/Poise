@@ -24,7 +24,7 @@ Spotify integration is optional. Users provide their own Spotify Client ID and a
 
 Poise stores local preferences (EQ on/off, active preset, Mix-Fixer state and strength, ISO 226 loudness compensation, Sony WH-1000XM5 seal trim, per-output device opt-in UIDs, per-track pinned presets, onboarding state, and launch-at-login registration) in macOS `UserDefaults` (automatic preset mode starts on at launch and can be toggled in the popover). Spotify credentials and tokens are stored in the macOS Keychain under `com.12ohan.Poise`.
 
-Poise also writes two optional local diagnostic logs solely on your Mac (never uploaded):
+Poise also writes two local diagnostic logs solely on your Mac (written automatically while Mix-Fixer and automatic preset mode are active; never uploaded):
 - `~/Library/Logs/Poise/ane_telemetry.jsonl` (rotated to `ane_telemetry.prev.jsonl` at 10 MB) — Mix-Fixer performance telemetry (inference latency, compute-plan backend shares, GPU power/throttle counters, memory footprint, thermal state, and applied EQ gains; contains no audio and no track titles or artists).
 - `~/Library/Application Support/Poise/detection.log` (trimmed around 200 KB) — local source-detection status transitions containing only app bundle identifiers and statuses (never track titles or artists).
 
