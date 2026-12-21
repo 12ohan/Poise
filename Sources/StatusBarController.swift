@@ -107,7 +107,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         vm.onTestAutomation = { [weak self] in self?.testPermissions() }
         vm.onPinTrack = { [weak self] in self?.pinCurrentTrack() }
         vm.onShowDetection = { [weak self] in self?.showDetectionDetail() }
-        vm.onTestYTMusic    = { [weak self] in self?.testYouTubeMusic() }
         vm.onToggleLogin    = { [weak self] in self?.toggleLoginItem() }
         vm.onToggleLoudness = { [weak self] in self?.toggleLoudness() }
         vm.onSetXM5SealTrim = { [weak self] val in self?.setXM5SealTrim(val) }
@@ -591,23 +590,6 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         }
         autoSelector.forgetCurrentTrack()
         syncVM()
-    }
-
-    private func testYouTubeMusic() {
-        Task { @MainActor in
-            var report = "Each line is a browser. ✓ = reading, ⚠ = setting missing\n\n"
-            let browsers: [YouTubeMusicService.BrowserKind] = [.chrome, .arc, .brave, .edge, .safari]
-            for browser in browsers {
-                report += "\(browser.appName): \(await YouTubeMusicService.diagnose(browser: browser))\n"
-            }
-            report += "\nIf you see ⚠, in the browser:\n"
-            report += "  • Chrome/Brave/Edge/Arc: View → Developer → 'Allow JavaScript from Apple Events'\n"
-            report += "  • Safari: Settings → Advanced → 'Show Develop menu' → Develop → same\n"
-            let alert = NSAlert()
-            alert.messageText = "YouTube Music access status"
-            alert.informativeText = report
-            alert.runModal()
-        }
     }
 
     // MARK: Spotify OAuth connect flow

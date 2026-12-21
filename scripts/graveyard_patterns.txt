@@ -22,3 +22,11 @@ Varsayılan
 Bas ağırlıklı
 Düz \(EQ kapalı\)
 Halk / Bozlak
+
+# Slice 5: Remove YouTube Music
+YouTubeMusicService
+WebAppAccessibilityReader
+YTMRsProvider
+SafariWebAppProvider
+music\.youtube\.com
+testYouTubeMusic

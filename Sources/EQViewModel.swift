@@ -109,7 +109,6 @@ final class EQViewModel: ObservableObject {
     var onNext: () -> Void = {}
     var onConnectSpotify: () -> Void = {}
     var onTestAutomation: () -> Void = {}
-    var onTestYTMusic: () -> Void = {}
     var onShowDetection: () -> Void = {}
     var onPinTrack: () -> Void = {}
     var onToggleLogin: () -> Void = {}

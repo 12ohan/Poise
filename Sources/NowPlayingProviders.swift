@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import Foundation
 
 /// Snapshot of what the user is listening to right now.
@@ -93,9 +92,9 @@ struct MusicProvider: NowPlayingProvider {
     }
 }
 
-// MARK: - Browser-based providers (YouTube, YouTube Music)
+// MARK: - Browser-based providers (YouTube)
 
-/// Reads any browser tab whose URL points at YouTube / YouTube Music,
+/// Reads any browser tab whose URL points at YouTube,
 /// returns the page title for parsing. Generic across Chrome-derivatives.
 private func readBrowserTabTitle(bundleID: String, appName: String, useURLPredicate: Bool = true) async -> (url: String, title: String)? {
     guard isAppRunning(bundleID: bundleID) else { return nil }
@@ -174,40 +173,40 @@ private func readBrowserTabTitle(bundleID: String, appName: String, useURLPredic
 struct ChromeProvider: NowPlayingProvider {
     let bundleID = "com.google.Chrome"
     func currentTrack() async -> NowPlayingTrack? {
-        guard let (url, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Google Chrome") else { return nil }
-        return parseYouTubeTitle(title: title, url: url, sourceBundle: bundleID)
+        guard let (_, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Google Chrome") else { return nil }
+        return parseYouTubeTitle(title: title, sourceBundle: bundleID)
     }
 }
 
 struct ArcProvider: NowPlayingProvider {
     let bundleID = "company.thebrowser.Browser"
     func currentTrack() async -> NowPlayingTrack? {
-        guard let (url, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Arc") else { return nil }
-        return parseYouTubeTitle(title: title, url: url, sourceBundle: bundleID)
+        guard let (_, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Arc") else { return nil }
+        return parseYouTubeTitle(title: title, sourceBundle: bundleID)
     }
 }
 
 struct BraveProvider: NowPlayingProvider {
     let bundleID = "com.brave.Browser"
     func currentTrack() async -> NowPlayingTrack? {
-        guard let (url, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Brave Browser") else { return nil }
-        return parseYouTubeTitle(title: title, url: url, sourceBundle: bundleID)
+        guard let (_, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Brave Browser") else { return nil }
+        return parseYouTubeTitle(title: title, sourceBundle: bundleID)
     }
 }
 
 struct EdgeProvider: NowPlayingProvider {
     let bundleID = "com.microsoft.edgemac"
     func currentTrack() async -> NowPlayingTrack? {
-        guard let (url, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Microsoft Edge") else { return nil }
-        return parseYouTubeTitle(title: title, url: url, sourceBundle: bundleID)
+        guard let (_, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Microsoft Edge") else { return nil }
+        return parseYouTubeTitle(title: title, sourceBundle: bundleID)
     }
 }
 
 struct SafariProvider: NowPlayingProvider {
     let bundleID = "com.apple.Safari"
     func currentTrack() async -> NowPlayingTrack? {
-        guard let (url, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Safari", useURLPredicate: false) else { return nil }
-        return parseYouTubeTitle(title: title, url: url, sourceBundle: bundleID)
+        guard let (_, title) = await readBrowserTabTitle(bundleID: bundleID, appName: "Safari", useURLPredicate: false) else { return nil }
+        return parseYouTubeTitle(title: title, sourceBundle: bundleID)
     }
 }
 
@@ -228,14 +227,13 @@ func cleanMusicTitle(_ s: String) -> String {
     return t.trimmingCharacters(in: .whitespaces)
 }
 
-// MARK: - YouTube / YouTube Music title parser
+// MARK: - YouTube title parser
 
 /// YouTube tab titles aren't standardized. Common shapes:
 ///   "Artist - Title - YouTube"
 ///   "Artist - Title (Official Video) - YouTube"
-///   "Title - Artist - YouTube Music"            ← YT Music reverses!
 ///   "(123) Artist - Title - YouTube"            ← (n) prefix when audio is playing in another tab
-private func parseYouTubeTitle(title: String, url: String, sourceBundle: String) -> NowPlayingTrack? {
+private func parseYouTubeTitle(title: String, sourceBundle: String) -> NowPlayingTrack? {
     var work = title
 
     // Strip leading "(123) " unread-count prefix
@@ -245,13 +243,8 @@ private func parseYouTubeTitle(title: String, url: String, sourceBundle: String)
         options: .regularExpression
     )
 
-    // Determine which suffix marker is present and remove it. Order matters
-    // because "- YouTube Music" must match BEFORE "- YouTube".
-    let isYouTubeMusic = work.contains("- YouTube Music") || url.contains("music.youtube.com")
-    // A Safari Web App's WINDOW title ends in " | YouTube Music", where a browser TAB title
-    // ends in " - YouTube Music". Both forms have to be stripped.
-    let suffixes = [" - YouTube Music", " - YouTube", " — YouTube Music", " — YouTube",
-                    " | YouTube Music", " | YouTube"]
+    // Remove the trailing YouTube tab-title suffix.
+    let suffixes = [" - YouTube", " — YouTube", " | YouTube"]
     for s in suffixes {
         if let range = work.range(of: s) {
             work = String(work[..<range.lowerBound])
@@ -274,138 +267,9 @@ private func parseYouTubeTitle(title: String, url: String, sourceBundle: String)
     guard parts.count >= 2 else { return nil }
 
     // YouTube: "Artist - Title"
-    // YouTube Music: "Title - Artist"
-    let artist: String
-    let songTitle: String
-    if isYouTubeMusic {
-        songTitle = parts[0]
-        artist = parts[1]
-    } else {
-        artist = parts[0]
-        songTitle = parts.dropFirst().joined(separator: " - ")
-    }
+    let artist = parts[0]
+    let songTitle = parts.dropFirst().joined(separator: " - ")
 
     guard !artist.isEmpty, !songTitle.isEmpty else { return nil }
     return NowPlayingTrack(artist: artist, title: songTitle, genre: nil, sourceBundleID: sourceBundle)
-}
-
-
-/// Accessibility is the one permission macOS never asks for on its own — an app has to
-/// request it, and without the request a feature built on it just silently does nothing,
-/// which is indistinguishable from a bug. Asked once per launch, and only by a provider whose
-/// app is actually running, so nobody who uses neither a web app nor ytm-rs sees the dialog.
-enum AccessibilityAccess {
-    private static let prompted = AtomicFlag()
-
-    /// True when the permission is granted; otherwise raises the system prompt the first
-    /// time it is asked this launch, and reports false either way.
-    static func isTrustedAskingOnce() -> Bool {
-        if AXIsProcessTrusted() { return true }
-        if prompted.claim() {
-            // Use the literal CFString key instead of the non-Sendable C global `kAXTrustedCheckOptionPrompt` (RT-10).
-            let key = "AXTrustedCheckOptionPrompt" as CFString
-            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
-        }
-        return false
-    }
-}
-
-final class AtomicFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-    /// Returns true the first time only.
-    func claim() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        if value { return false }
-        value = true
-        return true
-    }
-}
-
-/// Reads what is playing in a **Safari Web App** — a site the user added to the Dock, which
-/// runs as its own app with bundle id `com.apple.Safari.WebApp.<uuid>`.
-struct SafariWebAppProvider: NowPlayingProvider {
-    /// Window titles that name the site rather than anything playing in it.
-    private static let bareServiceNames: Set<String> = [
-        "youtube music", "youtube", "spotify", "soundcloud", "deezer",
-        "apple music", "tidal", "bandcamp", "yandex music", "music",
-    ]
-
-    private static func isBareServiceName(_ s: String) -> Bool {
-        bareServiceNames.contains(s.trimmingCharacters(in: .whitespaces).lowercased())
-    }
-
-    private static func webAppIsRunning() -> Bool {
-        !NSWorkspace.shared.runningApplications.filter {
-            ($0.bundleIdentifier ?? "").hasPrefix(bundlePrefix)
-        }.isEmpty
-    }
-
-    static let bundlePrefix = "com.apple.Safari.WebApp"
-    let bundleID = SafariWebAppProvider.bundlePrefix
-
-    func currentTrack() async -> NowPlayingTrack? {
-        guard Self.webAppIsRunning(), AccessibilityAccess.isTrustedAskingOnce() else { return nil }
-        guard let r = await WebAppAccessibilityReader.read() else { return nil }
-
-        // Best case: the player bar gave both, so there is nothing to guess.
-        if !r.title.isEmpty, let artist = r.artist, !artist.isEmpty {
-            return NowPlayingTrack(artist: artist, title: cleanMusicTitle(r.title),
-                                   genre: nil, sourceBundleID: r.bundleID)
-        }
-
-        let cleaned = cleanMusicTitle(r.windowTitle
-            .replacingOccurrences(of: " | YouTube Music", with: "")
-            .replacingOccurrences(of: " | YouTube", with: ""))
-        guard !cleaned.isEmpty, !Self.isBareServiceName(cleaned) else { return nil }
-        return NowPlayingTrack(artist: "", title: cleaned, genre: nil, sourceBundleID: r.bundleID)
-    }
-}
-
-/// Reads what is playing in **ytm-rs** (`io.github.grapedjuice.ytm-rs`), a native YouTube
-/// Music client written in Rust.
-struct YTMRsProvider: NowPlayingProvider {
-    let bundleID = "io.github.grapedjuice.ytm-rs"
-
-    /// U+2013 with a space either side, exactly as ytm-rs writes it.
-    static let separator = " \u{2013} "
-
-    func currentTrack() async -> NowPlayingTrack? {
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first,
-              AccessibilityAccess.isTrustedAskingOnce() else { return nil }
-        let pid = app.processIdentifier
-        let title = await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                cont.resume(returning: Self.windowTitle(pid: pid))
-            }
-        }
-        guard let title, let parsed = Self.parse(title) else { return nil }
-        return NowPlayingTrack(artist: parsed.artist, title: cleanMusicTitle(parsed.title),
-                               genre: nil, sourceBundleID: bundleID)
-    }
-
-    static func parse(_ windowTitle: String) -> (title: String, artist: String)? {
-        guard let cut = windowTitle.range(of: separator, options: .backwards) else { return nil }
-        let title = windowTitle[..<cut.lowerBound].trimmingCharacters(in: .whitespaces)
-        let artist = windowTitle[cut.upperBound...].trimmingCharacters(in: .whitespaces)
-        guard !title.isEmpty, !artist.isEmpty else { return nil }
-        return (title, artist)
-    }
-
-    private static func windowTitle(pid: pid_t) -> String? {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 1.0)
-        func value(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
-            var v: CFTypeRef?
-            return AXUIElementCopyAttributeValue(element, name as CFString, &v) == .success ? v : nil
-        }
-        let window: AXUIElement? = {
-            if let w = value(app, kAXMainWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID() {
-                return (w as! AXUIElement)
-            }
-            return (value(app, kAXWindowsAttribute) as? [AXUIElement])?.first
-        }()
-        guard let window else { return nil }
-        return value(window, kAXTitleAttribute) as? String
-    }
 }

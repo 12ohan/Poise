@@ -10,7 +10,7 @@ enum DetectionSourceKind {
     case catalog       // iTunes / Music.app genre
     case analyzing     // audio-content classifier pending
     case analyzed      // audio-content classifier done
-    case prefetch      // came from the Spotify/YT queue pre-fetch cache
+    case prefetch      // came from the Spotify queue pre-fetch cache
 
     /// Derives the source from the marker the resolver put in its detection tag, so the
     /// call sites don't each re-sniff the string.

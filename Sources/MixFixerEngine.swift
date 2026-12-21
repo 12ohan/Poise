@@ -21,7 +21,7 @@ import Foundation
 ///     1 Hz without a lock-step jump, and monitors cheap 62-band novelty every 3 s and silence gaps
 ///     every 1 s.
 ///   - Built-in continuous SoundAnalysis speech gate (`>= 2` consecutive speech windows) pauses
-///     Mix-Fixer cleanly on podcasts even on Spotify/YT Music or manual mode.
+///     Mix-Fixer cleanly on podcasts even on Spotify/YouTube or manual mode.
 @available(macOS 14.2, *)
 @MainActor
 final class MixFixerEngine {

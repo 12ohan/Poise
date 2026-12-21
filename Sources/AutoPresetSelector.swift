@@ -42,7 +42,7 @@ final class AutoPresetSelector {
     // Structured detection state — the source of truth for the UI.
     private(set) var lastArtist: String?
     private(set) var lastTitle: String?
-    private(set) var lastSourceApp: String?          // "YT Music (Chrome)", "Spotify", "Apple Music" …
+    private(set) var lastSourceApp: String?          // "Spotify", "Apple Music", "Chrome" …
     private(set) var lastSourceKind: DetectionSourceKind?
     private(set) var lastStatus: DetectionStatus = .idle
     /// UI-only label used when the local classifier cannot make a trustworthy choice.
@@ -83,20 +83,11 @@ final class AutoPresetSelector {
         lastGenreLabelOverride = nil
     }
 
-    /// Pre-fetched preset for whatever Spotify/YT Music will play after the current track.
+    /// Pre-fetched preset for whatever Spotify will play after the current track.
     /// Filled when we read the queue; consumed when a track change is detected.
     private var nextTrackID: String?
     private var nextTrackPreset: EQPreset?
     private var nextTrackInfo: String?
-
-    /// Browser bundles that we'll try to read YouTube Music DOM from.
-    private static let ytMusicBrowsers: [(YouTubeMusicService.BrowserKind, String)] = [
-        (.chrome, "com.google.Chrome"),
-        (.arc,    "company.thebrowser.Browser"),
-        (.brave,  "com.brave.Browser"),
-        (.edge,   "com.microsoft.edgemac"),
-        (.safari, "com.apple.Safari"),
-    ]
 
     var onStatusChange: (() -> Void)?
 
@@ -118,11 +109,6 @@ final class AutoPresetSelector {
         self.providers = [
             SpotifyProvider(),
             MusicProvider(),
-            // A site added to the Dock is its own app with no scripting dictionary; see
-            // SafariWebAppProvider.
-            SafariWebAppProvider(),
-            // Native Rust YouTube Music client: window title only, same permission.
-            YTMRsProvider(),
             ChromeProvider(),
             ArcProvider(),
             BraveProvider(),
@@ -208,7 +194,7 @@ final class AutoPresetSelector {
         case .noData:
             break
         }
-        // 3. "Artist - Title" embedded in the title field. Common on YouTube / YT Music where
+        // 3. "Artist - Title" embedded in the title field. Common on YouTube where
         //    a compilation/upload channel lands in the artist field (e.g. "NEA ZIXNH") and the
         //    real artist sits inside the title ("Gary Moore - Parisienne Walkways"). Split on
         //    the first dash and retry with the artist parsed from the title.
@@ -483,7 +469,7 @@ final class AutoPresetSelector {
     }
 
     /// Lightweight continuous SoundAnalysis speech hysteresis monitor for readable players
-    /// (Spotify, YT Music, Apple Music, YouTube) so podcasts — including intro-jingle podcasts —
+    /// (Spotify, Apple Music, YouTube) so podcasts — including intro-jingle podcasts —
     /// transition cleanly to `.voice` after >= 2 consecutive speech windows (E2E-6).
     private func scheduleSpeechMonitor(identity: String, resolvedPreset: EQPreset, isPinned: Bool = false) {
         speechMonitorTask?.cancel()
@@ -632,100 +618,8 @@ final class AutoPresetSelector {
             return
         }
 
-        // YouTube Music in a browser → try DOM-scraping path for queue lookahead.
-        if let browser = Self.ytMusicBrowsers.first(where: { $0.1 == sourceBundle })?.0 {
-            if await tickYouTubeMusic(browser: browser) {
-                DetectionLog.note("\(sourceNote) path=ytmusic-dom status=\(lastStatus)")
-                return
-            }
-            // Fell through (no YT Music tab, no JS permission, etc.) → reactive fallback.
-        }
-
         await tickAppleScript(sourceBundle: sourceBundle)
         DetectionLog.note("\(sourceNote) answered=\(lastAnsweredBy ?? "none") status=\(lastStatus)")
-    }
-
-    // MARK: - YouTube Music path (with pre-fetch via JS injection)
-
-    /// Returns true if YT Music produced a usable snapshot; false → caller should fall back.
-    private func tickYouTubeMusic(browser: YouTubeMusicService.BrowserKind) async -> Bool {
-        guard let snap = await boundedRead(seconds: Self.providerReadLimit,
-                                           { await YouTubeMusicService.readSnapshot(browser: browser) }),
-              let current = snap.current
-        else { return false }
-
-        let identity = current.identity
-        cancelUnreadableClassification()
-
-        if identity != lastTrackIdentity {
-            lastTrackIdentity = identity
-            lastArtworkURL = current.art
-            audioClassifyTask?.cancel()
-            speechMonitorTask?.cancel()
-            speechOverrideOriginalPreset = nil
-            let prefix = "YT Music (\(browser.appName)): \(current.artist) — \(current.title)"
-            let app = "YT Music (\(browser.appName))"
-
-            if nextTrackID == identity, let cached = nextTrackPreset {
-                applyIfChanged(cached)
-                lastDetection = "\(prefix) [pre-fetch ✓] → \(cached.name)"
-                markResolved(app: app, artist: current.artist, title: current.title, kind: .prefetch)
-                scheduleSpeechMonitor(identity: identity, resolvedPreset: cached)
-            } else {
-                markResolved(app: app, artist: current.artist, title: current.title, kind: .resolving)
-                lastDetection = "\(prefix) [looking up…]"
-                onStatusChange?()
-
-                let resolved = await catalogPreset(artist: current.artist, title: current.title,
-                                                   genreHint: nil)
-                guard enabled, lastTrackIdentity == identity else { return true }
-
-                if let (preset, tag) = resolved {
-                    applyIfChanged(preset)
-                    lastDetection = "\(prefix) \(tag) → \(preset.name)"
-                    let kind = DetectionSourceKind.forTag(tag)
-                    markResolved(app: app, artist: current.artist, title: current.title, kind: kind)
-                    scheduleSpeechMonitor(identity: identity, resolvedPreset: preset, isPinned: kind == .pinned)
-                } else {
-                    lastDetection = "\(prefix) [no catalog · analyzing audio…]"
-                    markResolved(app: app, artist: current.artist, title: current.title, kind: .analyzing)
-                    scheduleAudioClassification(identity: identity, displayPrefix: prefix,
-                                                allowVoice: false)
-                }
-            }
-
-            // Pre-resolve the next track if we have it (RT-7: cancel prior prefetch before spawning).
-            prefetchTask?.cancel()
-            prefetchTask = nil
-            nextTrackID = nil
-            nextTrackPreset = nil
-            nextTrackInfo = nil
-            if let next = snap.next {
-                prefetchTask = Task { [weak self] in await self?.prefetchYouTubeMusicNext(next) }
-            }
-            onStatusChange?()
-        } else {
-            let lookahead = nextTrackInfo.map { "  ⤴ next: " + $0 } ?? ""
-            let updated = "YT Music: \(current.artist) — \(current.title)\(lookahead)"
-            if updated != lastDetection {
-                lastDetection = updated
-                onStatusChange?()
-            }
-        }
-        return true
-    }
-
-    private func prefetchYouTubeMusicNext(_ next: YouTubeMusicService.Snapshot.Track) async {
-        if let (preset, _) = await catalogPreset(artist: next.artist, title: next.title, genreHint: nil) {
-            guard !Task.isCancelled, enabled else { return }
-            nextTrackID = next.identity
-            nextTrackPreset = preset
-            nextTrackInfo = "\(next.artist) — \(next.title) → \(preset.name)"
-            onStatusChange?()
-        } else {
-            guard !Task.isCancelled, enabled else { return }
-            nextTrackID = nil; nextTrackPreset = nil; nextTrackInfo = nil
-        }
     }
 
     // MARK: - Spotify Web API path (with pre-fetch)
@@ -1121,7 +1015,6 @@ final class AutoPresetSelector {
         case "com.microsoft.edgemac":           return "Edge"
         case "com.apple.Safari":                return "Safari"
         case "org.mozilla.firefox":             return "Firefox"
-        case "io.github.grapedjuice.ytm-rs":    return "YT Music (ytm-rs)"
         default:                                return bundle
         }
     }

@@ -1,9 +1,8 @@
 import Foundation
 
 /// Drives transport controls (previous / play-pause / next) on whichever supported
-/// player is currently producing audio. Each source uses its own channel:
+/// player is currently producing audio:
 ///   • Spotify / Apple Music   → AppleScript (`tell application id … to next track`)
-///   • YouTube Music (browser) → JS click in the player bar (`YouTubeMusicService`)
 ///
 /// Routing is by the current audio-source bundle (`AudioSourceMonitor`), the same
 /// signal the preset selector uses — so a press always targets what you're hearing.
@@ -14,15 +13,6 @@ enum PlaybackController {
 
     enum Action { case previous, playPause, next }
 
-    /// Browser bundle → YT Music browser kind, for routing browser audio to YT Music.
-    private static let browsers: [String: YouTubeMusicService.BrowserKind] = [
-        "com.google.Chrome":          .chrome,
-        "company.thebrowser.Browser": .arc,
-        "com.brave.Browser":          .brave,
-        "com.microsoft.edgemac":      .edge,
-        "com.apple.Safari":           .safari,
-    ]
-
     /// Resolves the current audio source and performs the action on it.
     /// Returns true on a confirmed action, false if nothing controllable is playing.
     @discardableResult
@@ -30,8 +20,6 @@ enum PlaybackController {
         switch source() {
         case .spotify:    return await runAppleScript(bundleID: "com.spotify.client", action: action)
         case .appleMusic: return await runAppleScript(bundleID: "com.apple.Music", action: action)
-        case .youtubeMusic(let browser):
-            return await YouTubeMusicService.sendControl(action.ytControl, browser: browser)
         case .none:
             return false
         }
@@ -41,7 +29,6 @@ enum PlaybackController {
 
     private enum Source {
         case spotify, appleMusic
-        case youtubeMusic(YouTubeMusicService.BrowserKind)
         case none
     }
 
@@ -50,9 +37,7 @@ enum PlaybackController {
         switch bundle {
         case "com.spotify.client": return .spotify
         case "com.apple.Music":    return .appleMusic
-        default:
-            if let browser = browsers[bundle] { return .youtubeMusic(browser) }
-            return .none
+        default:                   return .none
         }
     }
 
@@ -78,16 +63,5 @@ enum PlaybackController {
         """
         let out = await AppleScriptRunner.runString(script)
         return out?.trimmingCharacters(in: .whitespacesAndNewlines) == "OK"
-    }
-}
-
-@available(macOS 14.2, *)
-private extension PlaybackController.Action {
-    var ytControl: YouTubeMusicService.Control {
-        switch self {
-        case .previous:  return .previous
-        case .playPause: return .playPause
-        case .next:      return .next
-        }
     }
 }

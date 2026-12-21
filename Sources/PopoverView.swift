@@ -727,7 +727,6 @@ struct PopoverView: View {
                         tint: vm.spotifyConnected ? Color(hex: 0x1DB954) : .white,
                         action: vm.onConnectSpotify)
             settingsRow(icon: "lock.shield", title: "Test automation permissions", action: vm.onTestAutomation)
-            settingsRow(icon: "play.rectangle", title: "Test YT Music access", action: vm.onTestYTMusic)
             settingsRow(icon: "questionmark.circle",
                         title: "Why this genre?",
                         action: vm.onShowDetection)
