@@ -81,24 +81,12 @@ with open("Sources/EQPreset.swift", encoding="utf-8") as f:
 with open("Sources/OutputProfile.swift", encoding="utf-8") as f:
     op_src = f.read()
 
-has_xm5_base = bool(re.search(r'\blet\s+xm5Baseline\s*:', eq_src))
-has_chu_base = bool(re.search(r'\blet\s+chuIIBaseline\s*:', eq_src))
-has_xm5_prof = bool(re.search(r'\bcase\s+xm5\b', op_src))
-has_chu_prof = bool(re.search(r'\bcase\s+chuII\b', op_src))
-
-if has_xm5_base and has_xm5_prof and not has_chu_base and not has_chu_prof:
-    base_sym, prof_case = "xm5Baseline", "xm5"
-elif has_chu_base and has_chu_prof and not has_xm5_base and not has_xm5_prof:
-    base_sym, prof_case = "chuIIBaseline", "chuII"
-else:
-    sys.exit(
-        f"VERIFY FAIL: inconsistent XM5/ChuII symbols "
-        f"(xm5Base={has_xm5_base}, chuBase={has_chu_base}, xm5Prof={has_xm5_prof}, chuProf={has_chu_prof})"
-    )
+if not re.search(r'\blet\s+xm5Baseline\s*:', eq_src) or not re.search(r'\bcase\s+xm5\b', op_src):
+    sys.exit("VERIFY FAIL: missing xm5Baseline in EQPreset.swift or case xm5 in OutputProfile.swift")
 
 with open(os.path.join(td, "BaselineAlias.swift"), "w", encoding="utf-8") as out:
-    out.write(f"let verifyXM5Baseline: [EQBand] = {base_sym}\n")
-    out.write(f"let verifyXM5Profile: OutputProfile = .{prof_case}\n")
+    out.write("let verifyXM5Baseline: [EQBand] = xm5Baseline\n")
+    out.write("let verifyXM5Profile: OutputProfile = .xm5\n")
 
 with open(os.path.join(td, "main.swift"), "w", encoding="utf-8") as out:
     out.write(r'''
@@ -265,10 +253,6 @@ DSP_SRCS=(
     "$DSP_TMPDIR/main.swift"
 )
 DSP_FRAMEWORKS=("-framework" "Foundation" "-framework" "AVFAudio")
-if [[ -f "Sources/Localization.swift" ]]; then
-    DSP_SRCS+=("Sources/Localization.swift")
-    DSP_FRAMEWORKS+=("-framework" "SwiftUI")
-fi
 
 swiftc \
     -O \
