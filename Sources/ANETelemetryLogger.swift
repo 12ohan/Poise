@@ -433,6 +433,9 @@ final class ANETelemetryLogger: @unchecked Sendable {
         lock.lock()
         guard !pendingLines.isEmpty else {
             lock.unlock()
+            if synchronous {
+                ioQueue.sync {}
+            }
             return
         }
         let batch = pendingLines.joined()

@@ -856,6 +856,9 @@ final class AudioEngine {
     // MARK: Async startup (zero MainActor blocking)
 
     private func beginStart() {
+        if startTask != nil {
+            teardownAudioResources()
+        }
         startTask?.cancel()
         startGeneration &+= 1
         let gen = startGeneration
@@ -875,10 +878,11 @@ final class AudioEngine {
         guard userWantsEQ, shouldProcessForCurrentDevice() else { return }
 
         // Exception safety: any failure or cancellation partway through tears down every
-        // CoreAudio object created so far so no orphaned tap can ever persist.
+        // CoreAudio object created so far so no orphaned tap can ever persist, gated on
+        // generation ownership so a stale cancelled task can never tear down a newer generation.
         var started = false
         defer {
-            if !started {
+            if !started && gen == startGeneration {
                 teardownAudioResources()
             }
         }

@@ -28,10 +28,10 @@ component, its authors, its license, and the obligations it imposes.
 
 **Component:** `Resources/DiscogsEffNet.mlmodelc` (compiled Core ML model, bundled and
 redistributed in the app), together with its derived resources:
-`Resources/discogs_styles.txt` (the 400-label style taxonomy), and — in the source
-tree — `ml-pipeline/DiscogsEffNet.mlpackage`,
-`ml-pipeline/discogs-effnet-bsdynamic-1.onnx`, and
-`ml-pipeline/discogs-effnet-metadata.json`.
+`Resources/discogs_styles.txt` (the 400-label style taxonomy), the committed
+`ml-pipeline/discogs-effnet-metadata.json`, and the locally re-downloadable/regenerated
+(gitignored) `ml-pipeline/discogs-effnet-bsdynamic-1.onnx` and
+`ml-pipeline/DiscogsEffNet.mlpackage`.
 
 **Original model:** "Discogs-EffNet" / `EffnetDiscogs` (EfficientNet-B0), a music
 style-classification and embedding model predicting the top-400 Discogs music styles.
