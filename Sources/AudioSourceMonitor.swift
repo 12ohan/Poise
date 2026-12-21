@@ -21,6 +21,7 @@ enum AudioSourceMonitor {
         guard !pids.isEmpty else { return [] }
 
         let myPID = ProcessInfo.processInfo.processIdentifier
+        let myBundleID = Bundle.main.bundleIdentifier
         var candidates: [(bundle: String, priority: Int)] = []
 
         for pid in pids where pid != myPID {
@@ -28,6 +29,7 @@ enum AudioSourceMonitor {
             // whose own bundle id is "*.helper" or nil. Walk up the parent chain until
             // we find an ancestor that NSRunningApplication recognises as a user-facing app.
             guard let bundle = resolveUserFacingBundleID(startingAt: pid) else { continue }
+            if let myBundleID, bundle == myBundleID { continue }
             candidates.append((bundle, priority(for: bundle)))
         }
 
