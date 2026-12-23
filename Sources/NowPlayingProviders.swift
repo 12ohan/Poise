@@ -20,6 +20,70 @@ protocol NowPlayingProvider: Sendable {
     func currentTrack() async -> NowPlayingTrack?
 }
 
+/// Event emitted by Spotify (`com.spotify.client.PlaybackStateChanged`) or
+/// Apple Music (`com.apple.Music.playerInfo`) via `DistributedNotificationCenter`.
+enum DistributedPlayerEvent: Equatable, Sendable {
+    case playing(NowPlayingTrack)
+    case pausedOrStopped(bundleID: String)
+}
+
+/// Parses distributed media notifications from Spotify and Apple Music so
+/// `AutoPresetSelector` tracks metadata changes with zero polling.
+enum DistributedPlayerNotification {
+    static let spotifyNotificationName = Notification.Name("com.spotify.client.PlaybackStateChanged")
+    static let appleMusicNotificationName = Notification.Name("com.apple.Music.playerInfo")
+
+    static let eventDrivenBundleIDs: Set<String> = [
+        "com.spotify.client",
+        "com.apple.Music",
+    ]
+
+    static func parse(name: String, userInfo: [AnyHashable: Any]?) -> DistributedPlayerEvent? {
+        let bundleID: String
+        switch name {
+        case spotifyNotificationName.rawValue:
+            bundleID = "com.spotify.client"
+        case appleMusicNotificationName.rawValue:
+            bundleID = "com.apple.Music"
+        default:
+            return nil
+        }
+
+        guard let userInfo,
+              let rawState = userInfo["Player State"] as? String else {
+            return nil
+        }
+        let state = rawState.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        switch state {
+        case "playing":
+            let title = (userInfo["Name"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let directArtist = (userInfo["Artist"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let albumArtist = (userInfo["Album Artist"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let artist = directArtist.isEmpty ? albumArtist : directArtist
+            guard !title.isEmpty, !artist.isEmpty else { return nil }
+
+            let rawGenre = (userInfo["Genre"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let genre = (bundleID == "com.apple.Music" && !(rawGenre?.isEmpty ?? true)) ? rawGenre : nil
+
+            return .playing(NowPlayingTrack(
+                artist: artist,
+                title: title,
+                genre: genre,
+                sourceBundleID: bundleID
+            ))
+        case "paused", "stopped":
+            return .pausedOrStopped(bundleID: bundleID)
+        default:
+            return nil
+        }
+    }
+}
+
 private func isAppRunning(bundleID: String) -> Bool {
     !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
 }

@@ -6,7 +6,7 @@
     <key>com.apple.security.get-task-allow</key>
     <true/>
 
-    <!-- Required for AppleScript (executed via /usr/bin/osascript) to address other apps
+    <!-- Required for in-process AppleScript (`OSAScript` / `NSAppleScript`) to address other apps
          under hardened runtime. Without this, macOS silently fails the prompt and the user
          never sees a TCC dialog. -->
     <key>com.apple.security.automation.apple-events</key>

@@ -1,29 +1,36 @@
 import Foundation
+import OSAKit
 
 /// Outcome of an AppleScript run. Distinguishes between "no data" (success but empty
 /// because e.g. the app isn't playing) and "permission/error" so the caller can decide
 /// whether to surface a user-visible diagnostic.
-enum AppleScriptResult: Sendable {
+enum AppleScriptResult: Equatable, Sendable {
     case success(String)
     case permissionDenied
     case appNotRunning
     case otherError(Int, String)
 }
 
-/// Runs short AppleScript snippets asynchronously on **per-target-app isolated serial queues**
-/// with bounded in-flight depth (`maxInFlight = 2`) so a hung browser NEVER stalls Spotify,
-/// Apple Music, or other apps (RT-7).
+/// Runs short AppleScript snippets asynchronously in-process via per-lane `OSAScript` /
+/// `OSALanguageInstance` (with `NSAppleScript` fallback) on **per-target-app isolated
+/// serial queues** with bounded in-flight depth (`maxInFlightPerTarget = 2`) so a hung
+/// browser NEVER stalls Spotify, Apple Music, other apps, or `@MainActor` (RT-7).
 ///
-/// Executes via `/usr/bin/osascript` child `Process` so timeouts or
-/// `boundedRead` cancellations cleanly call `proc.terminate()`.
+/// Running in-process eliminates short-lived child processes (preventing macOS
+/// WindowServer Mach port exhaustion), while per-lane `OSALanguageInstance` prevents
+/// the `-1751` (`errOSAInvalidID`) collisions seen when multiple threads invoke shared
+/// `NSAppleScript` concurrently. Every script is wrapped in an explicit Apple Event
+/// `with timeout of N seconds` block so hung targets fail cleanly with `-1712`.
 enum AppleScriptRunner {
-    private static let defaultTimeout: TimeInterval = 4.0
+    static let defaultTimeout: TimeInterval = 3.0
     private static let maxInFlightPerTarget = 2
 
     private final class TargetLane: @unchecked Sendable {
         let queue: DispatchQueue
         private let lock = NSLock()
         private var inFlight = 0
+        /// Dedicated AppleScript OSA component instance owned exclusively by `queue`.
+        private var languageInstance: OSALanguageInstance?
 
         init(targetKey: String) {
             self.queue = DispatchQueue(
@@ -44,6 +51,15 @@ enum AppleScriptRunner {
             inFlight = max(0, inFlight - 1)
             lock.unlock()
         }
+
+        /// Must be called ONLY on `self.queue`.
+        func ensureLanguageInstance() -> OSALanguageInstance? {
+            if let languageInstance { return languageInstance }
+            guard let appleScript = OSALanguage(forName: "AppleScript") else { return nil }
+            let instance = OSALanguageInstance(language: appleScript)
+            languageInstance = instance
+            return instance
+        }
     }
 
     private final class LaneRegistry: @unchecked Sendable {
@@ -62,7 +78,7 @@ enum AppleScriptRunner {
 
     /// Parses target app bundle ID or app name from `tell application [id] "..."` so each
     /// target app gets its own isolated serial lane.
-    private static func targetKey(from source: String) -> String {
+    static func targetKey(from source: String) -> String {
         let patterns = [
             #"tell\s+application\s+id\s+"([^"]+)""#,
             #"tell\s+application\s+"([^"]+)""#,
@@ -77,6 +93,19 @@ enum AppleScriptRunner {
             }
         }
         return "default"
+    }
+
+    /// Wraps `source` in an explicit Apple Event reply timeout block. Inner `with timeout`
+    /// blocks (e.g. `with timeout of 3 seconds`) continue to govern their own bodies while
+    /// outer top-level statements (`if it is running`, transport verbs, permission probes)
+    /// are also bounded.
+    static func wrapWithTimeout(_ source: String, timeout: TimeInterval) -> String {
+        let seconds = max(1, Int(ceil(timeout)))
+        return """
+        with timeout of \(seconds) seconds
+        \(source)
+        end timeout
+        """
     }
 
     /// Returns just the string output, or nil on any failure. Use `run(_:)` for diagnostics.
@@ -95,158 +124,111 @@ enum AppleScriptRunner {
             return .otherError(-1712, "Target queue busy (\(key))")
         }
 
-        let handle = ProcessHandle()
+        let flag = CancellationFlag()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<AppleScriptResult, Never>) in
                 lane.queue.async {
                     defer { lane.releaseSlot() }
-                    let result = runViaOsascript(source: source, timeout: timeout, handle: handle)
+                    if flag.isCancelled {
+                        cont.resume(returning: .otherError(-1712, "AppleScript cancelled before execution"))
+                        return
+                    }
+                    let result = runInProcess(source: source, timeout: timeout, lane: lane)
+                    if flag.isCancelled {
+                        cont.resume(returning: .otherError(-1712, "AppleScript cancelled"))
+                        return
+                    }
                     cont.resume(returning: result)
                 }
             }
         } onCancel: {
-            handle.terminate()
+            flag.cancel()
         }
     }
 
-    private final class ProcessHandle: @unchecked Sendable {
+    private final class CancellationFlag: @unchecked Sendable {
         private let lock = NSLock()
-        private var proc: Process?
-        private var didCancel = false
+        private var cancelled = false
 
-        func attach(_ process: Process) -> Bool {
-            lock.lock(); defer { lock.unlock() }
-            if didCancel { return false }
-            proc = process
-            return true
-        }
-
-        func detach() {
+        func cancel() {
             lock.lock()
-            proc = nil
+            cancelled = true
             lock.unlock()
         }
 
-        func terminate() {
-            lock.lock()
-            didCancel = true
-            let p = proc
-            lock.unlock()
-            if let p, p.isRunning {
-                p.terminate()
-            }
-        }
-
-        var wasCancelled: Bool {
+        var isCancelled: Bool {
             lock.lock(); defer { lock.unlock() }
-            return didCancel
+            return cancelled
         }
     }
 
-    private static func runViaOsascript(source: String, timeout: TimeInterval, handle: ProcessHandle) -> AppleScriptResult {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-"]
-
-        let stdinPipe = Pipe()
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        proc.standardInput = stdinPipe
-        proc.standardOutput = stdoutPipe
-        proc.standardError = stderrPipe
-
-        guard handle.attach(proc) else {
-            return .otherError(-1712, "AppleScript cancelled before launch")
-        }
-        defer { handle.detach() }
-
-        let doneSem = DispatchSemaphore(value: 0)
-        proc.terminationHandler = { _ in doneSem.signal() }
-
-        do {
-            try proc.run()
-        } catch {
-            proc.terminationHandler = nil
-            return .otherError(-1, "osascript launch failed: \(error.localizedDescription)")
-        }
-
-        if let data = source.data(using: .utf8) {
-            // Use throwing Swift FileHandle API so an early child exit (EPIPE) never throws an
-            // uncatchable Objective-C NSException (SIGABRT).
-            try? stdinPipe.fileHandleForWriting.write(contentsOf: data)
-        }
-        try? stdinPipe.fileHandleForWriting.close()
-
-        // Drain stdout/stderr asynchronously to avoid pipe-buffer deadlock on large DOM returns.
-        let outBox = DataBox()
-        let errBox = DataBox()
-        let readGroup = DispatchGroup()
-        readGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            outBox.set(stdoutPipe.fileHandleForReading.readDataToEndOfFile())
-            readGroup.leave()
-        }
-        readGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            errBox.set(stderrPipe.fileHandleForReading.readDataToEndOfFile())
-            readGroup.leave()
-        }
-
-        let waitResult = doneSem.wait(timeout: .now() + max(0.5, timeout))
-        if waitResult == .timedOut {
-            if proc.isRunning {
-                proc.terminate()
+    private static func runInProcess(
+        source: String,
+        timeout: TimeInterval,
+        lane: TargetLane
+    ) -> AppleScriptResult {
+        autoreleasepool {
+            let effectiveSource = wrapWithTimeout(source, timeout: timeout)
+            if let instance = lane.ensureLanguageInstance() {
+                let script = OSAScript(
+                    source: effectiveSource,
+                    from: nil,
+                    languageInstance: instance,
+                    using: []
+                )
+                var errorInfo: NSDictionary?
+                guard script.compileAndReturnError(&errorInfo) else {
+                    if let err = errorInfo { return parseErrorInfo(err) }
+                    return .otherError(-1, "Failed to compile AppleScript")
+                }
+                let descriptor = script.executeAndReturnError(&errorInfo)
+                if let err = errorInfo {
+                    return parseErrorInfo(err)
+                }
+                return .success(descriptor?.stringValue ?? "")
             }
-            // Brief grace period; escalate to SIGKILL if child ignores SIGTERM.
-            if doneSem.wait(timeout: .now() + 0.25) == .timedOut, proc.isRunning {
-                kill(proc.processIdentifier, SIGKILL)
-                _ = doneSem.wait(timeout: .now() + 0.25)
+
+            guard let script = NSAppleScript(source: effectiveSource) else {
+                return .otherError(-1, "Failed to initialize NSAppleScript")
             }
-            _ = readGroup.wait(timeout: .now() + 0.25)
-            return .otherError(-1712, "AppleScript timed out after \(timeout)s")
+            var errorInfo: NSDictionary?
+            let descriptor = script.executeAndReturnError(&errorInfo)
+            if let err = errorInfo {
+                return parseErrorInfo(err)
+            }
+            return .success(descriptor.stringValue ?? "")
         }
-
-        _ = readGroup.wait(timeout: .now() + 0.5)
-
-        if handle.wasCancelled {
-            return .otherError(-1712, "AppleScript cancelled")
-        }
-
-        let outStr = String(data: outBox.get(), encoding: .utf8) ?? ""
-        let errStr = (String(data: errBox.get(), encoding: .utf8) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if proc.terminationStatus == 0 {
-            // Strip only the single trailing newline emitted by osascript.
-            let cleaned = outStr.hasSuffix("\n") ? String(outStr.dropLast()) : outStr
-            return .success(cleaned)
-        }
-
-        return parseOsascriptError(errStr)
     }
 
-    private final class DataBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var data = Data()
-        func set(_ d: Data) { lock.lock(); data = d; lock.unlock() }
-        func get() -> Data { lock.lock(); defer { lock.unlock() }; return data }
+    private static func parseErrorInfo(_ errorInfo: NSDictionary) -> AppleScriptResult {
+        let code = (errorInfo[OSAScriptErrorNumber] as? NSNumber)?.intValue
+            ?? (errorInfo[NSAppleScript.errorNumber] as? NSNumber)?.intValue
+            ?? -1
+        let msg = (errorInfo[OSAScriptErrorMessage] as? String)
+            ?? (errorInfo[NSAppleScript.errorMessage] as? String)
+            ?? (errorInfo[OSAScriptErrorBriefMessage] as? String)
+            ?? (errorInfo[NSAppleScript.errorBriefMessage] as? String)
+            ?? "AppleScript error \(code)"
+        return classifyError(code: code, message: msg)
     }
 
-    private static func parseOsascriptError(_ msg: String) -> AppleScriptResult {
-        var code = -1
-        if let rx = try? NSRegularExpression(pattern: #"\((-?\d+)\)\s*$"#),
-           let m = rx.firstMatch(in: msg, range: NSRange(msg.startIndex..., in: msg)),
-           m.numberOfRanges >= 2,
-           let r = Range(m.range(at: 1), in: msg),
-           let parsed = Int(msg[r]) {
-            code = parsed
-        }
-        if code == -1743 || msg.contains("(-1743)") {
+    static func classifyError(code: Int, message: String) -> AppleScriptResult {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if code == -1743 || trimmed.contains("(-1743)") {
             return .permissionDenied
         }
-        if code == -1728 || msg.contains("(-1728)") || msg.lowercased().contains("isn't running") {
+        if code == -1728 || code == -600 || code == -10814
+            || trimmed.contains("(-1728)")
+            || trimmed.contains("(-600)")
+            || trimmed.contains("(-10814)")
+            || lower.contains("isn't running")
+            || lower.contains("isn\u{2019}t running")
+            || lower.contains("not running")
+            || lower.contains("can't be found")
+            || lower.contains("can\u{2019}t be found") {
             return .appNotRunning
         }
-        return .otherError(code, msg)
+        return .otherError(code, trimmed)
     }
 }
