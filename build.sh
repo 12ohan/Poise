@@ -25,7 +25,9 @@ cp Info.plist "$APP_BUNDLE/Contents/Info.plist"
 RES="$APP_BUNDLE/Contents/Resources"
 [ -f Resources/AppIcon.icns ]                  && cp Resources/AppIcon.icns "$RES/"
 [ -d Resources/DiscogsEffNet.mlmodelc ]        && cp -R Resources/DiscogsEffNet.mlmodelc "$RES/"
-[ -d Resources/MixFixer_ced_mini_44k.mlmodelc ] && cp -R Resources/MixFixer_ced_mini_44k.mlmodelc "$RES/"
+for mf_model in Resources/MixFixer_locked_ms_*.mlmodelc; do
+    [ -d "$mf_model" ] && cp -R "$mf_model" "$RES/"
+done
 [ -f Resources/mel_filterbank_96x257.f32 ]     && cp Resources/mel_filterbank_96x257.f32 "$RES/"
 [ -f Resources/discogs_styles.txt ]            && cp Resources/discogs_styles.txt "$RES/"
 [ -f Resources/selftest_input.f32 ]            && cp Resources/selftest_input.f32 "$RES/"

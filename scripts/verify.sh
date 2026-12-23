@@ -12,7 +12,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== [1/3] Strict-concurrency build (./build.sh) ==="
+echo "=== [1/4] Strict-concurrency build (./build.sh) ==="
 if ! grep -q -- '-strict-concurrency=complete' build.sh; then
     echo "VERIFY FAIL: build.sh no longer passes -strict-concurrency=complete" >&2
     exit 1
@@ -46,7 +46,7 @@ fi
 echo "[OK] Build succeeded with 0 errors and 0 compiler warnings."
 
 echo ""
-echo "=== [2/3] Pure-Swift DSP characterization check ==="
+echo "=== [2/4] Pure-Swift DSP characterization check (incl. piecewise F-14 headroom) ==="
 if [[ -z "${SDK_PATH:-}" ]]; then
     if [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]]; then
         SDK_PATH="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
@@ -64,12 +64,12 @@ with open("Sources/MixFixerEngine.swift", encoding="utf-8") as f:
     mf = f.read()
 
 m = re.search(
-    r'(nonisolated\s+static\s+let\s+bandCount.*?static\s+func\s+makeEQBands\s*\(\s*gainsDB:\s*\[Float\]\s*\)\s*->\s*\[EQBand\]\s*\{.*?\n    \})',
+    r'(nonisolated\s+static\s+let\s+bandCount.*?static\s+let\s+bandSpecs:\s*\[BandSpec\]\s*=\s*\[.*?\n    \])',
     mf,
     re.S,
 )
 if not m:
-    sys.exit("VERIFY FAIL: could not extract MixFixerEngine bandSpecs / makeEQBands math block")
+    sys.exit("VERIFY FAIL: could not extract MixFixerEngine F-14 constants & bandSpecs block")
 
 with open(os.path.join(td, "MixFixerMath.swift"), "w", encoding="utf-8") as out:
     out.write("import Foundation\n\nenum MixFixerMathCheck {\n")
@@ -190,52 +190,72 @@ for (phon, expLow, expHigh) in shelfExpected {
     expect("shelfHigh(\(Int(phon)))", g.high, expHigh)
 }
 
-// 5. MixFixerEngine band-spec & worst-case preamp / loudness coupling
+// 5. Locked M/S v2 F-14 band-spec & exact piecewise headroom / loudness coupling (S3-04)
 expectCond("MixFixer bandCount == 8", MixFixerMathCheck.bandCount == 8)
+expectCond("MixFixer msBandCount == 16", MixFixerMathCheck.msBandCount == 16)
 expectCond("MixFixer bandSpecs.count == 8", MixFixerMathCheck.bandSpecs.count == 8)
-expect("MixFixer liveClampDB", Double(MixFixerMathCheck.liveClampDB), 3.5, tol: 1e-9)
+expect("MixFixer f14LowMidMaxBoostDB", Double(MixFixerMathCheck.f14LowMidMaxBoostDB), 3.5, tol: 1e-9)
+expect("MixFixer f14HighMaxBoostDB", Double(MixFixerMathCheck.f14HighMaxBoostDB), 5.5, tol: 1e-9)
+expect("MixFixer f14MinCutDB", Double(MixFixerMathCheck.f14MinCutDB), -8.0, tol: 1e-9)
+expect("MixFixer f14SplitHz", MixFixerMathCheck.f14SplitHz, 2150.0, tol: 1e-9)
 let expectedMFFreqs: [Float] = [50, 125, 280, 650, 1500, 3200, 6500, 11000]
 expectCond("MixFixer center frequencies", MixFixerMathCheck.bandSpecs.map(\.freq) == expectedMFFreqs)
 
-let wc100 = MixFixerMathCheck.makeEQBands(gainsDB: [Float](repeating: MixFixerMathCheck.liveClampDB, count: MixFixerMathCheck.bandCount))
-let wc060 = MixFixerMathCheck.makeEQBands(gainsDB: [Float](repeating: MixFixerMathCheck.liveClampDB * 0.60, count: MixFixerMathCheck.bandCount))
-let preNatMF100 = EQPreset.preampOffsetDB(forBands: natXM5.bands + wc100, sampleRate: 48000)
-let preNatMF60  = EQPreset.preampOffsetDB(forBands: natXM5.bands + wc060, sampleRate: 48000)
-let preHHMF60_44 = EQPreset.preampOffsetDB(forBands: hhXM5.bands + wc060, sampleRate: 44100)
-expect("preNatMF100", Double(preNatMF100), -11.239614487)
-expect("preNatMF60",  Double(preNatMF60),  -9.834594727)
-expect("MF headroom recovery 60% vs 100%", Double(preNatMF60 - preNatMF100), 1.405019760)
-expect("preHHMF60_44", Double(preHHMF60_44), -9.831443787)
+let f14Ceil100: (Double) -> Double = { FrequencyResponse.f14CeilingDB(at: $0, scale: 1.0) }
+let f14Ceil060: (Double) -> Double = { FrequencyResponse.f14CeilingDB(at: $0, scale: 0.6) }
 
-let mfResp48 = FrequencyResponse.responseDB(bands: wc060, globalGainDB: 0, sampleRate: 48000, freqs: expectedMFFreqs.map(Double.init))
-let expMFResp48: [Double] = [
-    1.381502576, 2.493462300, 2.788362192, 2.734601960,
-    2.741610479, 2.743950136, 2.600195221, 1.470842132,
-]
-for i in expMFResp48.indices {
-    expect("MF_wc60@\(Int(expectedMFFreqs[i]))Hz", mfResp48[i], expMFResp48[i])
+let preFlatF14_100 = EQPreset.preampOffsetDB(forBands: [], sampleRate: 48000, extraCeilingDB: f14Ceil100)
+let preNatF14_100  = EQPreset.preampOffsetDB(forBands: natXM5.bands, sampleRate: 48000, extraCeilingDB: f14Ceil100)
+let preNatF14_060  = EQPreset.preampOffsetDB(forBands: natXM5.bands, sampleRate: 48000, extraCeilingDB: f14Ceil060)
+let preHHF14_060_44 = EQPreset.preampOffsetDB(forBands: hhXM5.bands, sampleRate: 44100, extraCeilingDB: f14Ceil060)
+expect("preFlatF14_100 (exact -(5.5+1.5))", Double(preFlatF14_100), -7.000000000)
+expect("preNatF14_100 (exact natXM5 - 5.5)", Double(preNatF14_100), -13.240264893)
+expect("preNatF14_060 (exact natXM5 - 3.3)", Double(preNatF14_060), -11.040264893)
+expect("F-14 headroom recovery 60% vs 100%", Double(preNatF14_060 - preNatF14_100), 2.200000000)
+expect("preHHF14_060_44", Double(preHHF14_060_44), -11.047164249)
+
+// Low-band peak (<= 2150 Hz) reserves exact +3.5 dB, NOT +5.5 dB.
+let lowPeak = [EQBand(frequency: 500, gain: 8.0, bandwidth: 1.0, filterType: .parametric)]
+let preLowBase = EQPreset.preampOffsetDB(forBands: lowPeak, sampleRate: 48000)
+let preLowF14  = EQPreset.preampOffsetDB(forBands: lowPeak, sampleRate: 48000, extraCeilingDB: f14Ceil100)
+expect("F-14 <=2150 Hz reserve == +3.5 dB", Double(preLowBase - preLowF14), 3.500000000, tol: 1e-4)
+
+// Pure -8.0 dB cuts charge 0.0 boost headroom scale; +2.75 dB @ 6.5 kHz requires ~0.50 scale.
+let pureCutBands = MixFixerMathCheck.bandSpecs.map {
+    EQBand(frequency: $0.freq, gain: -8.0, bandwidth: $0.bandwidthOctaves, filterType: $0.filterType)
 }
+let cutScale = FrequencyResponse.requiredF14HeadroomScale(midBands: pureCutBands, sideBands: pureCutBands, sampleRate: 48000)
+expect("F-14 pure -8 dB cut requiredScale == 0.0", Double(cutScale), 0.0, tol: 1e-6)
 
 let applyNoMF = LoudnessCompensation.apply(
     to: natXM5, volumeDB: -25.0, sampleRate: 48000,
-    trackLUFSOffsetDB: -2.0, extraHeadroomBands: [], postCeilingDB: -1.0
+    trackLUFSOffsetDB: -2.0, postCeilingDB: -1.0
 )
-let applyMF60 = LoudnessCompensation.apply(
+let applyF14_060 = LoudnessCompensation.apply(
     to: natXM5, volumeDB: -25.0, sampleRate: 48000,
-    trackLUFSOffsetDB: -2.0, extraHeadroomBands: wc060, postCeilingDB: -1.0
+    trackLUFSOffsetDB: -2.0, postCeilingDB: -1.0,
+    extraHeadroomCeilingDB: f14Ceil060
 )
-expect("applyNoMF.phon", applyNoMF.phon, 70.120799077)
-expect("applyNoMF.low",  applyNoMF.lowGainDB, 3.735987655)
-expect("applyNoMF.high", applyNoMF.highGainDB, 1.028073733)
-expect("applyMF60.phon", applyMF60.phon, 68.026727060)
-expect("applyMF60.low",  applyMF60.lowGainDB, 4.526046648)
-expect("applyMF60.high", applyMF60.highGainDB, 1.243215123)
+let applyF14_100 = LoudnessCompensation.apply(
+    to: natXM5, volumeDB: -25.0, sampleRate: 48000,
+    trackLUFSOffsetDB: -2.0, postCeilingDB: -1.0,
+    extraHeadroomCeilingDB: f14Ceil100
+)
+expect("applyNoMF.phon",    applyNoMF.phon,       70.120799077)
+expect("applyNoMF.low",     applyNoMF.lowGainDB,   3.735987655)
+expect("applyNoMF.high",    applyNoMF.highGainDB,  1.028073733)
+expect("applyF14_060.phon", applyF14_060.phon,    66.809608372)
+expect("applyF14_060.low",  applyF14_060.lowGainDB, 4.980536733)
+expect("applyF14_060.high", applyF14_060.highGainDB, 1.366479250)
+expect("applyF14_100.phon", applyF14_100.phon,    64.366074883)
+expect("applyF14_100.low",  applyF14_100.lowGainDB, 5.890186886)
+expect("applyF14_100.high", applyF14_100.highGainDB, 1.611933884)
 
 if failures > 0 {
     fputs("VERIFY FAIL: \(failures) DSP characterization assertion(s) failed.\n", stderr)
     return 1
 }
-print("[OK] DSP characterization passed (prewarp, XM5/desktop curves, preamp, ISO 226 loudness, MixFixer band-spec/headroom).")
+print("[OK] DSP characterization passed (prewarp, XM5/desktop curves, preamp, ISO 226 loudness, F-14 piecewise headroom).")
 return 0
 }
 
@@ -266,7 +286,11 @@ swiftc \
 "$DSP_TMPDIR/dsp_verify"
 
 echo ""
-echo "=== [3/3] Graveyard regex scan ==="
+echo "=== [3/4] Slice 3 Locked M/S v2 unit tests & Swift-vs-Python M/S parity ==="
+./scripts/test_locked_ms_v2.sh
+
+echo ""
+echo "=== [4/4] Graveyard regex scan ==="
 python3 - "$BIN_PATH" <<'PY'
 import os, re, subprocess, sys
 
@@ -342,7 +366,7 @@ raw_bin = open(bin_path, "rb").read()
 utf8_runs = "\n".join(
     m.decode("utf-8", "ignore")
     for m in re.findall(
-        rb'(?:[\x20-\x7e]|[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}){4,}',
+        rb'(?:[\x20-\x7e]|[\xc2-\xdf][\x80-\xbf]|[\xe0-\xf4][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}){4,}',
         raw_bin,
     )
 )

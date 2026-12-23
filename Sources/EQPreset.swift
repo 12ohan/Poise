@@ -111,22 +111,48 @@ struct EQPreset: Codable, Equatable, Identifiable {
     }
 
     /// Computes required negative preamp (dB) for an arbitrary band stack at `sampleRate`:
-    /// peak combined magnitude response plus `dispersionMarginDB` (1.5 dB) when non-flat.
-    static func preampOffsetDB(forBands bands: [EQBand], sampleRate: Double = 48000) -> Float {
-        let flat = bands.isEmpty || bands.allSatisfy { abs($0.gain) < 0.01 }
-        guard !flat else { return 0 }
+    /// peak combined magnitude response (plus optional frequency-domain `extraCeilingDB` such as
+    /// the exact piecewise F-14 Mix-Fixer reserve) plus `dispersionMarginDB` (1.5 dB) when non-flat.
+    static func preampOffsetDB(
+        forBands bands: [EQBand],
+        sampleRate: Double = 48000,
+        extraCeilingDB: ((Double) -> Double)? = nil
+    ) -> Float {
+        let bandsFlat = bands.isEmpty || bands.allSatisfy { abs($0.gain) < 0.01 }
+        if extraCeilingDB == nil && bandsFlat { return 0 }
+
         let sr = sampleRate > 0 ? sampleRate : 48000
+        let baseAxis: [Double]
+        if let _ = extraCeilingDB {
+            // Include exact F-14 split anchors (2150.0, 2150.01 Hz) alongside the 240-pt log axis
+            // so piecewise frequency-domain headroom ceilings are evaluated with zero step error.
+            baseAxis = headroomAxisWithF14Anchors
+        } else {
+            baseAxis = headroomAxis
+        }
+
         let axis: [Double]
         if sr < 40500 {
             let nyqLimit = sr * 0.495
-            axis = headroomAxis.filter { $0 < nyqLimit }
+            axis = baseAxis.filter { $0 < nyqLimit }
         } else {
-            axis = headroomAxis
+            axis = baseAxis
         }
-        guard !axis.isEmpty else { return -dispersionMarginDB }
-        let combinedPeak = FrequencyResponse.responseDB(
+        guard !axis.isEmpty else { return bandsFlat && extraCeilingDB == nil ? 0 : -dispersionMarginDB }
+
+        var response = FrequencyResponse.responseDB(
             bands: bands, globalGainDB: 0, sampleRate: sr, freqs: axis
-        ).max() ?? 0
+        )
+        var hasExtraCeiling = false
+        if let extraCeilingDB {
+            for i in axis.indices {
+                let extra = max(0.0, extraCeilingDB(axis[i]))
+                if extra > 0.001 { hasExtraCeiling = true }
+                response[i] += extra
+            }
+        }
+        if bandsFlat && !hasExtraCeiling { return 0 }
+        let combinedPeak = response.max() ?? 0
         return -(max(0, Float(combinedPeak)) + dispersionMarginDB)
     }
 
@@ -140,6 +166,13 @@ struct EQPreset: Codable, Equatable, Identifiable {
     var preampOffsetDB: Float { preampOffsetDB(sampleRate: 48000) }
 
     private static let headroomAxis = FrequencyResponse.frequencyAxis(points: 240)
+    private static let headroomAxisWithF14Anchors: [Double] = {
+        var pts = FrequencyResponse.frequencyAxis(points: 240)
+        pts.append(FrequencyResponse.f14SplitHz)
+        pts.append(FrequencyResponse.f14SplitHz + 0.01)
+        pts.sort()
+        return pts
+    }()
 
     /// Final globalGain (dB) at the default 48 kHz rate (or `globalGainOverrideDB` if set).
     var globalGainDB: Float { globalGainOverrideDB ?? (preampOffsetDB + makeupGainDB) }

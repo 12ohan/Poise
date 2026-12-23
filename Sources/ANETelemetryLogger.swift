@@ -6,12 +6,12 @@ import Foundation
 ///
 /// Buffers rolling JSONL records in memory and flushes every 60 s (plus synchronous flush on Quit)
 /// to `~/Library/Logs/Poise/ane_telemetry.jsonl`, combining:
-///   - Per-inference CoreML latency (ms), track-lock state & predicted 8-band EQ gains (dB)
+///   - Per-inference CoreML latency (ms), track-lock state & predicted 16-band M/S EQ gains (dB)
 ///   - One-time `MLComputePlan` dispatch shares (`ane_op_share`, `cpu_op_share`, `gpu_op_share`)
-///     and honest execution backend label (`cpu_fp32_v1`)
+///     and honest execution backend label (`cpu_fp32_v2`)
 ///   - Live zero-sudo `libIOReport.dylib` GPU metrics (`GPU Energy`, `GPUPH`, throttler counters)
 ///   - Process `phys_footprint` (MB) and macOS `ProcessInfo.thermalState`
-///   - Anomaly tripwire on latency spikes `> 15 ms`, GPU throttle increments, or serious/critical thermals.
+///   - Anomaly tripwire on latency spikes `> 25 ms`, GPU throttle increments, or serious/critical thermals.
 final class ANETelemetryLogger: @unchecked Sendable {
     struct Snapshot: Sendable {
         var lastANEMs: Double = 0
@@ -27,7 +27,7 @@ final class ANETelemetryLogger: @unchecked Sendable {
         var aneOpShare: Double = 0
         var cpuOpShare: Double = 0
         var gpuOpShare: Double = 0
-        var computeBackend: String = "cpu_fp32_v1"
+        var computeBackend: String = "cpu_fp32_v2"
         var computePlanRecorded: Bool = false
     }
 
@@ -118,7 +118,7 @@ final class ANETelemetryLogger: @unchecked Sendable {
         let backend: String
         switch units {
         case .cpuOnly:
-            backend = "cpu_fp32_v1"
+            backend = "cpu_fp32_v2"
         case .all:
             backend = "all"
         case .cpuAndGPU:
@@ -377,9 +377,9 @@ final class ANETelemetryLogger: @unchecked Sendable {
         let io = sampleIOReport()
         let thermal = Self.thermalString()
         let footMB = Self.currentFootprintMB()
-        // Honest anomaly criteria: latency spikes > 15 ms, GPU throttle increments, or serious/critical thermals.
-        // Intentional `cpu_fp32_v1` CPU execution (~2.5 ms) does NOT trigger bogus false-positive anomalies.
-        let anomaly = (safeInferMs > 15.0) || (io.throttleTotal > 0) || (thermal == "serious" || thermal == "critical")
+        // Honest anomaly criteria: latency spikes > 25 ms (allowing minor OS scheduling jitter
+        // above ~10.7-12 ms LockedMSNet CPU inference), GPU throttle increments, or serious/critical thermals.
+        let anomaly = (safeInferMs > 25.0) || (io.throttleTotal > 0) || (thermal == "serious" || thermal == "critical")
 
         let nowWall = CFAbsoluteTimeGetCurrent()
         var shouldFlush = false
@@ -406,14 +406,19 @@ final class ANETelemetryLogger: @unchecked Sendable {
         let gpuShare = Self.safeDouble(snap.gpuOpShare)
 
         let gainsStr = appliedGainsDB.map { String(format: "%.2f", Double(Self.safeFloat($0))) }.joined(separator: ",")
+        let midSlice = appliedGainsDB.prefix(8)
+        let sideSlice = appliedGainsDB.count >= 16 ? Array(appliedGainsDB[8..<16]) : Array(midSlice)
+        let midStr = midSlice.map { String(format: "%.2f", Double(Self.safeFloat($0))) }.joined(separator: ",")
+        let sideStr = sideSlice.map { String(format: "%.2f", Double(Self.safeFloat($0))) }.joined(separator: ",")
         let ts = Self.safeDouble(Date().timeIntervalSince1970)
         let line = String(
-            format: "{\"ts\":%.3f,\"backend\":\"%@\",\"lock_state\":\"%@\",\"ane_op_share\":%.4f,\"cpu_op_share\":%.4f,\"gpu_op_share\":%.4f,\"feat_ms\":%.2f,\"ane_ms\":%.2f,\"mini_ms\":%.2f,\"gpu_w\":%.2f,\"gpu_active_pct\":%.1f,\"gpu_heavy\":%@,\"gpu_throttle_total\":%lld,\"gpu_throttle_hwpi\":%lld,\"gpu_throttle_dpe\":%lld,\"gpu_throttle_ivdm\":%lld,\"footprint_mb\":%.1f,\"thermal\":\"%@\",\"strength\":%.2f,\"rms\":%.4f,\"anomaly\":%@,\"gains_db\":[%@]}\n",
+            format: "{\"ts\":%.3f,\"backend\":\"%@\",\"lock_state\":\"%@\",\"ane_op_share\":%.4f,\"cpu_op_share\":%.4f,\"gpu_op_share\":%.4f,\"feat_ms\":%.2f,\"ane_ms\":%.2f,\"mini_ms\":%.2f,\"gpu_w\":%.2f,\"gpu_active_pct\":%.1f,\"gpu_heavy\":%@,\"gpu_throttle_total\":%lld,\"gpu_throttle_hwpi\":%lld,\"gpu_throttle_dpe\":%lld,\"gpu_throttle_ivdm\":%lld,\"footprint_mb\":%.1f,\"thermal\":\"%@\",\"strength\":%.2f,\"rms\":%.4f,\"anomaly\":%@,\"gains_db\":[%@],\"mid_gains_db\":[%@],\"side_gains_db\":[%@]}\n",
             ts, backend, lockState, aneShare, cpuShare, gpuShare,
             safeFeatMs, safeInferMs, safeInferMs,
             io.gpuW, io.gpuActivePct, (io.gpuW > 50.0 || io.gpuActivePct > 80.0) ? "true" : "false",
             io.throttleTotal, io.throttleHWPI, io.throttleDPE, io.throttleIVDM,
-            footMB, thermal, Double(safeStrength), Double(safeRMS), anomaly ? "true" : "false", gainsStr
+            footMB, thermal, Double(safeStrength), Double(safeRMS), anomaly ? "true" : "false",
+            gainsStr, midStr, sideStr
         )
 
         pendingLines.append(line)

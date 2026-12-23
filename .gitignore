@@ -9,6 +9,7 @@ build/
 # DiscogsEffNet.mlmodelc (8.8 MB) is committed; MixFixer_ced_mini_44k.mlmodelc (~39 MB)
 # is fetched from Hugging Face via ./scripts/fetch-models.sh so no Git LFS is needed.
 Resources/MixFixer_ced_mini_44k.mlmodelc/
+Resources/MixFixer_locked_ms_*.mlmodelc/
 ml-pipeline/discogs-effnet-bsdynamic-1.onnx
 ml-pipeline/DiscogsEffNet.mlpackage/
 ml-pipeline/venv/

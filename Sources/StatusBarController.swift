@@ -17,7 +17,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     private var clickMonitor: Any?
     private let spectrum = SpectrumAnalyzer()
     private var displayTimer: Timer?
-    /// Level 3 Neural Mastering EQ (Solo Pure-FP32 CED-Mini + Audio-Driven Track Lock).
+    /// Level 3 Neural Mastering EQ (Locked M/S v2 + Audio-Driven Track Lock).
     private lazy var mixFixer = MixFixerEngine(audio: audio)
     private var lastMixFixerTrackKey: String = ""
     private var lastCurveKey: String = ""
@@ -62,7 +62,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         mixFixer.onTrackBoundaryDetected = { [weak self] in
             self?.autoSelector.notifyAudioTrackBoundary()
         }
-        let savedStrength = UserDefaults.standard.object(forKey: mixFixerStrengthKey) as? Double ?? 0.60
+        let savedStrength = UserDefaults.standard.object(forKey: mixFixerStrengthKey) as? Double ?? Double(MixFixerEngine.defaultStrength)
         mixFixer.strength = Float(savedStrength)
         let savedMixFixerOn = UserDefaults.standard.object(forKey: mixFixerEnabledKey) as? Bool ?? true
         mixFixer.enabled = savedMixFixerOn
@@ -369,19 +369,39 @@ final class StatusBarController: NSObject, NSWindowDelegate {
             sampleRate: sr,
             freqs: vm.freqs
         )
+        if !audio.bypassed, let sidePreset = audio.resolvedSidePreset {
+            vm.sideResponseDB = FrequencyResponse.responseDB(
+                bands: sidePreset.bands,
+                globalGainDB: sidePreset.globalGainDB(sampleRate: sr),
+                sampleRate: sr,
+                freqs: vm.freqs
+            )
+        } else {
+            vm.sideResponseDB = []
+        }
         lastCurveKey = curveKey
     }
 
-    /// Cache key for the drawn curve. Includes profile, sample rate, seal trim, track LUFS offset,
-    /// loudness state, and Mix-Fixer gains.
+    /// Cache key for the drawn curve. Includes profile, sample rate, bypass, seal trim,
+    /// track LUFS offset, loudness state, and both Mid & Side Mix-Fixer gains.
     private var curveKey: String {
         let loudness = audio.loudnessState
         let sr = audio.currentSampleRate
         let resolvedGlobal = audio.resolvedPreset.globalGainDB(sampleRate: sr)
-        let mfGainsKey = audio.isMusicPresetActive
-            ? audio.mixFixerBands.map { String(format: "%.2f", Double($0.gain)) }.joined(separator: ",")
+        let mfMidKey = audio.isMusicPresetActive
+            ? audio.mixFixerMidGains.map { String(format: "%.2f", Double($0)) }.joined(separator: ",")
             : ""
-        let mfKey = String(format: "%d:%.3f:%@", audio.mixFixerActive ? 1 : 0, Double(audio.mixFixerHeadroomScale), mfGainsKey)
+        let mfSideKey = audio.isMusicPresetActive
+            ? audio.mixFixerSideGains.map { String(format: "%.2f", Double($0)) }.joined(separator: ",")
+            : ""
+        let mfKey = String(
+            format: "%d:%d:%.3f:%@|%@",
+            audio.bypassed ? 1 : 0,
+            audio.mixFixerActive ? 1 : 0,
+            Double(audio.mixFixerHeadroomScale),
+            mfMidKey,
+            mfSideKey
+        )
         let lowGainDB: Double = loudness?.lowGainDB ?? 0.0
         let highGainDB: Double = loudness?.highGainDB ?? 0.0
         return "\(audio.activePreset.name)|\(audio.activeProfile)|\(Int(sr.rounded()))|\(mfKey)|"
@@ -460,6 +480,8 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         vm.mixFixerLoaded = mixFixer.isLoaded
         vm.mixFixerStrength = Double(mixFixer.strength)
         vm.mixFixerGainsDB = mixFixer.currentGainsDB
+        vm.mixFixerMidGainsDB = mixFixer.currentMidGainsDB
+        vm.mixFixerSideGainsDB = mixFixer.currentSideGainsDB
         vm.mixFixerSilent = mixFixer.isSilentHold
         vm.mixFixerPausedForNonMusic = mixFixer.isPausedForNonMusic
         vm.mixFixerPausePresetName = mixFixer.pauseReasonPresetName
