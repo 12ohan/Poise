@@ -52,15 +52,19 @@ final class EQViewModel: ObservableObject {
     // EQ curve
     @Published var freqs: [Double] = []
     @Published var responseDB: [Double] = []
+    /// Optional Side-channel EQ curve shown as a subtle dashed overlay when Mid/Side diverge.
+    @Published var sideResponseDB: [Double] = []
 
     // Live spectrum (0...1 per band)
     @Published var spectrum: [Float] = []
 
-    // Level 3 Neural Mastering EQ (Track-Locked Solo CED-Mini) + Telemetry
+    // Level 3 Neural Mastering EQ (Locked M/S v2 Track-Lock) + Telemetry
     @Published var mixFixerOn = false
     @Published var mixFixerLoaded = false
-    @Published var mixFixerStrength: Double = 0.60
-    @Published var mixFixerGainsDB: [Float] = [Float](repeating: 0, count: 8)
+    @Published var mixFixerStrength: Double = 1.0
+    @Published var mixFixerGainsDB: [Float] = [Float](repeating: 0, count: 16)
+    @Published var mixFixerMidGainsDB: [Float] = [Float](repeating: 0, count: 8)
+    @Published var mixFixerSideGainsDB: [Float] = [Float](repeating: 0, count: 8)
     @Published var mixFixerSilent = true
     @Published var mixFixerPausedForNonMusic = false
     @Published var mixFixerPausePresetName: String? = nil

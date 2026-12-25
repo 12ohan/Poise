@@ -6,12 +6,12 @@ import Foundation
 ///
 /// Buffers rolling JSONL records in memory and flushes every 60 s (plus synchronous flush on Quit)
 /// to `~/Library/Logs/Poise/ane_telemetry.jsonl`, combining:
-///   - Per-inference CoreML latency (ms), track-lock state & predicted 8-band EQ gains (dB)
+///   - Per-inference CoreML latency (ms), track-lock state & predicted 16-band M/S EQ gains (dB)
 ///   - One-time `MLComputePlan` dispatch shares (`ane_op_share`, `cpu_op_share`, `gpu_op_share`)
-///     and honest execution backend label (`cpu_fp32_v1`)
+///     and honest execution backend label (`cpu_fp32_v2`)
 ///   - Live zero-sudo `libIOReport.dylib` GPU metrics (`GPU Energy`, `GPUPH`, throttler counters)
 ///   - Process `phys_footprint` (MB) and macOS `ProcessInfo.thermalState`
-///   - Anomaly tripwire on latency spikes `> 15 ms`, GPU throttle increments, or serious/critical thermals.
+///   - Anomaly tripwire on latency spikes `> 25 ms`, GPU throttle increments, or serious/critical thermals.
 final class ANETelemetryLogger: @unchecked Sendable {
     struct Snapshot: Sendable {
         var lastANEMs: Double = 0
@@ -27,7 +27,7 @@ final class ANETelemetryLogger: @unchecked Sendable {
         var aneOpShare: Double = 0
         var cpuOpShare: Double = 0
         var gpuOpShare: Double = 0
-        var computeBackend: String = "cpu_fp32_v1"
+        var computeBackend: String = "cpu_fp32_v2"
         var computePlanRecorded: Bool = false
     }
 
@@ -61,8 +61,16 @@ final class ANETelemetryLogger: @unchecked Sendable {
     private var prevSample: CFDictionary?
     private var prevSampleTime: Double = 0
 
-    let logFileURL: URL
-    private let prevLogURL: URL
+    /// Default production JSONL telemetry file (`~/Library/Logs/Poise/ane_telemetry.jsonl`).
+    static var defaultLogFileURL: URL {
+        // Match `~/Library/Application Support/Poise` casing on case-sensitive APFS (ANE-7).
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Poise", isDirectory: true)
+            .appendingPathComponent("ane_telemetry.jsonl")
+    }
+
+    let logFileURL: URL?
+    private let prevLogURL: URL?
     private let maxLogBytes: UInt64 = 10 * 1024 * 1024 // 10 MB auto-rotation
     private let flushIntervalSeconds: Double = 60.0
 
@@ -73,14 +81,21 @@ final class ANETelemetryLogger: @unchecked Sendable {
     private var lastFlushTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var snap = Snapshot()
 
-    init() {
-        // Match `~/Library/Application Support/Poise` casing on case-sensitive APFS (ANE-7).
-        let logDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/Poise", isDirectory: true)
-        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
-        self.logFileURL = logDir.appendingPathComponent("ane_telemetry.jsonl")
-        self.prevLogURL = logDir.appendingPathComponent("ane_telemetry.prev.jsonl")
-        setupIOReport()
+    /// Pass `logFileURL: nil` for strictly in-memory telemetry (zero disk I/O in unit tests),
+    /// or a temporary file URL for isolated JSONL schema tests (`M4`).
+    init(logFileURL: URL? = ANETelemetryLogger.defaultLogFileURL) {
+        if let url = logFileURL {
+            let logDir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+            self.logFileURL = url
+            let ext = url.pathExtension.isEmpty ? "jsonl" : url.pathExtension
+            let stem = url.deletingPathExtension().lastPathComponent
+            self.prevLogURL = logDir.appendingPathComponent("\(stem).prev.\(ext)")
+            setupIOReport()
+        } else {
+            self.logFileURL = nil
+            self.prevLogURL = nil
+        }
     }
 
     deinit {
@@ -118,7 +133,7 @@ final class ANETelemetryLogger: @unchecked Sendable {
         let backend: String
         switch units {
         case .cpuOnly:
-            backend = "cpu_fp32_v1"
+            backend = "cpu_fp32_v2"
         case .all:
             backend = "all"
         case .cpuAndGPU:
@@ -205,7 +220,7 @@ final class ANETelemetryLogger: @unchecked Sendable {
                         self.pendingLines.append(planLine)
                     }
                 } catch {
-                    // Leave defaults (0/1/0 for cpu_fp32_v1) without disrupting audio.
+                    // Leave defaults (0/0/0 with backend cpu_fp32_v2) without disrupting audio.
                 }
             }
         }
@@ -377,9 +392,9 @@ final class ANETelemetryLogger: @unchecked Sendable {
         let io = sampleIOReport()
         let thermal = Self.thermalString()
         let footMB = Self.currentFootprintMB()
-        // Honest anomaly criteria: latency spikes > 15 ms, GPU throttle increments, or serious/critical thermals.
-        // Intentional `cpu_fp32_v1` CPU execution (~2.5 ms) does NOT trigger bogus false-positive anomalies.
-        let anomaly = (safeInferMs > 15.0) || (io.throttleTotal > 0) || (thermal == "serious" || thermal == "critical")
+        // Honest anomaly criteria: latency spikes > 25 ms (allowing minor OS scheduling jitter
+        // above ~10.7-12 ms LockedMSNet CPU inference), GPU throttle increments, or serious/critical thermals.
+        let anomaly = (safeInferMs > 25.0) || (io.throttleTotal > 0) || (thermal == "serious" || thermal == "critical")
 
         let nowWall = CFAbsoluteTimeGetCurrent()
         var shouldFlush = false
@@ -406,14 +421,19 @@ final class ANETelemetryLogger: @unchecked Sendable {
         let gpuShare = Self.safeDouble(snap.gpuOpShare)
 
         let gainsStr = appliedGainsDB.map { String(format: "%.2f", Double(Self.safeFloat($0))) }.joined(separator: ",")
+        let midSlice = (0..<8).map { $0 < appliedGainsDB.count ? appliedGainsDB[$0] : Float(0.0) }
+        let sideSlice = (0..<8).map { (8 + $0) < appliedGainsDB.count ? appliedGainsDB[8 + $0] : Float(0.0) }
+        let midStr = midSlice.map { String(format: "%.2f", Double(Self.safeFloat($0))) }.joined(separator: ",")
+        let sideStr = sideSlice.map { String(format: "%.2f", Double(Self.safeFloat($0))) }.joined(separator: ",")
         let ts = Self.safeDouble(Date().timeIntervalSince1970)
         let line = String(
-            format: "{\"ts\":%.3f,\"backend\":\"%@\",\"lock_state\":\"%@\",\"ane_op_share\":%.4f,\"cpu_op_share\":%.4f,\"gpu_op_share\":%.4f,\"feat_ms\":%.2f,\"ane_ms\":%.2f,\"mini_ms\":%.2f,\"gpu_w\":%.2f,\"gpu_active_pct\":%.1f,\"gpu_heavy\":%@,\"gpu_throttle_total\":%lld,\"gpu_throttle_hwpi\":%lld,\"gpu_throttle_dpe\":%lld,\"gpu_throttle_ivdm\":%lld,\"footprint_mb\":%.1f,\"thermal\":\"%@\",\"strength\":%.2f,\"rms\":%.4f,\"anomaly\":%@,\"gains_db\":[%@]}\n",
+            format: "{\"ts\":%.3f,\"backend\":\"%@\",\"lock_state\":\"%@\",\"ane_op_share\":%.4f,\"cpu_op_share\":%.4f,\"gpu_op_share\":%.4f,\"feat_ms\":%.2f,\"ane_ms\":%.2f,\"mini_ms\":%.2f,\"gpu_w\":%.2f,\"gpu_active_pct\":%.1f,\"gpu_heavy\":%@,\"gpu_throttle_total\":%lld,\"gpu_throttle_hwpi\":%lld,\"gpu_throttle_dpe\":%lld,\"gpu_throttle_ivdm\":%lld,\"footprint_mb\":%.1f,\"thermal\":\"%@\",\"strength\":%.2f,\"rms\":%.4f,\"anomaly\":%@,\"gains_db\":[%@],\"mid_gains_db\":[%@],\"side_gains_db\":[%@]}\n",
             ts, backend, lockState, aneShare, cpuShare, gpuShare,
             safeFeatMs, safeInferMs, safeInferMs,
             io.gpuW, io.gpuActivePct, (io.gpuW > 50.0 || io.gpuActivePct > 80.0) ? "true" : "false",
             io.throttleTotal, io.throttleHWPI, io.throttleDPE, io.throttleIVDM,
-            footMB, thermal, Double(safeStrength), Double(safeRMS), anomaly ? "true" : "false", gainsStr
+            footMB, thermal, Double(safeStrength), Double(safeRMS), anomaly ? "true" : "false",
+            gainsStr, midStr, sideStr
         )
 
         pendingLines.append(line)
@@ -431,6 +451,12 @@ final class ANETelemetryLogger: @unchecked Sendable {
     /// Flush buffered JSONL lines to disk. Pass `synchronous: true` during app termination.
     func flush(synchronous: Bool = false) {
         lock.lock()
+        guard let url = logFileURL, let prevURL = prevLogURL else {
+            pendingLines.removeAll(keepingCapacity: true)
+            lastFlushTime = CFAbsoluteTimeGetCurrent()
+            lock.unlock()
+            return
+        }
         guard !pendingLines.isEmpty else {
             lock.unlock()
             if synchronous {
@@ -443,8 +469,6 @@ final class ANETelemetryLogger: @unchecked Sendable {
         lastFlushTime = CFAbsoluteTimeGetCurrent()
         lock.unlock()
 
-        let url = logFileURL
-        let prevURL = prevLogURL
         let maxBytes = maxLogBytes
 
         let work: @Sendable () -> Void = {

@@ -183,9 +183,9 @@ enum LoudnessCompensation {
     /// adjusted by a clamped per-track integrated loudness offset `trackLUFSOffsetDB`
     /// (`-10.0 ... +4.0 dB` relative to `-14.0 LUFS`).
     ///
-    /// Optional `extraHeadroomBands` (e.g. static worst-case Mix-Fixer reserve) are folded into
-    /// the preamp headroom term ONLY (not into the 1 kHz spectral shape), keeping the SPL
-    /// estimate exact while remaining 100% decoupled from live Mix-Fixer gain updates.
+    /// Optional frequency-domain `extraHeadroomCeilingDB` (e.g. exact piecewise F-14 Mix-Fixer
+    /// ceiling) is folded into the preamp headroom term ONLY (not into the 1 kHz spectral shape),
+    /// keeping the SPL estimate exact while remaining 100% decoupled from live Mix-Fixer gain updates.
     ///
     /// Solved as a fixed point, because the compensation changes the very level it is
     /// computed from: a boost lowers the preamp, which lowers the level, which asks for more.
@@ -195,19 +195,20 @@ enum LoudnessCompensation {
         volumeDB: Double,
         sampleRate: Double = 48000,
         trackLUFSOffsetDB: Double = 0.0,
-        extraHeadroomBands: [EQBand] = [],
-        postCeilingDB: Double = 0.0
+        postCeilingDB: Double = 0.0,
+        extraHeadroomCeilingDB: ((Double) -> Double)? = nil
     ) -> Result {
         let sr = sampleRate > 0 ? sampleRate : 48000
         let clampedOffset = min(max(trackLUFSOffsetDB, minTrackLUFSOffsetDB), maxTrackLUFSOffsetDB)
         func levelAt1kHz(_ p: EQPreset) -> Double {
             let effectiveGlobalGain: Float
-            if extraHeadroomBands.isEmpty {
+            if extraHeadroomCeilingDB == nil {
                 effectiveGlobalGain = p.globalGainDB(sampleRate: sr)
             } else {
                 effectiveGlobalGain = EQPreset.preampOffsetDB(
-                    forBands: p.bands + extraHeadroomBands,
-                    sampleRate: sr
+                    forBands: p.bands,
+                    sampleRate: sr,
+                    extraCeilingDB: extraHeadroomCeilingDB
                 ) + p.makeupGainDB
             }
             return FrequencyResponse.responseDB(

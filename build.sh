@@ -14,10 +14,33 @@ if [[ "$BUILD_FLAVOR" != "development" && "$BUILD_FLAVOR" != "install" ]]; then
     exit 1
 fi
 
-if [[ "$BUILD_FLAVOR" == "install" && "${ALLOW_MISSING_MIXFIXER:-0}" != "1" && ! -d "Resources/MixFixer_ced_mini_44k.mlmodelc" ]]; then
-    echo "ERROR: Refusing to install — Resources/MixFixer_ced_mini_44k.mlmodelc is missing." >&2
+collect_mixfixer_models() {
+    local search_dir="$1"
+    MF_MODELS=()
+    shopt -s nullglob
+    local mf_model
+    for mf_model in "$search_dir"/MixFixer_locked_ms_*.mlmodelc; do
+        if [[ -d "$mf_model" ]] && { [[ -f "$mf_model/coremldata.bin" ]] || [[ -f "$mf_model/model.mil" ]]; }; then
+            MF_MODELS+=("$mf_model")
+        elif [[ -e "$mf_model" || -L "$mf_model" ]]; then
+            echo "BUILD FAIL: invalid Mix-Fixer model bundle (missing coremldata.bin/model.mil): $mf_model" >&2
+            shopt -u nullglob
+            exit 1
+        fi
+    done
+    shopt -u nullglob
+    if [[ "${#MF_MODELS[@]}" -gt 1 ]]; then
+        echo "BUILD FAIL: multiple MixFixer_locked_ms_*.mlmodelc bundles found in $search_dir/ (${MF_MODELS[*]}). Keep only one active model." >&2
+        exit 1
+    fi
+}
+
+collect_mixfixer_models "Resources"
+
+if [[ "$BUILD_FLAVOR" == "install" && "${ALLOW_MISSING_MIXFIXER:-0}" != "1" && "${#MF_MODELS[@]}" -ne 1 ]]; then
+    echo "ERROR: Refusing to install — no valid Resources/MixFixer_locked_ms_*.mlmodelc bundle found." >&2
     echo "Installing from a checkout/worktree without the Mix-Fixer CoreML model would strip Level 3 Mix-Fixer from /Applications/$APP_NAME.app." >&2
-    echo "Run './build.sh install' from a checkout containing Resources/MixFixer_ced_mini_44k.mlmodelc, or set ALLOW_MISSING_MIXFIXER=1 to override." >&2
+    echo "Run './build.sh install' from a checkout containing a single valid Resources/MixFixer_locked_ms_*.mlmodelc, or set ALLOW_MISSING_MIXFIXER=1 to override." >&2
     exit 1
 fi
 
@@ -32,7 +55,9 @@ cp Info.plist "$APP_BUNDLE/Contents/Info.plist"
 RES="$APP_BUNDLE/Contents/Resources"
 [ -f Resources/AppIcon.icns ]                  && cp Resources/AppIcon.icns "$RES/"
 [ -d Resources/DiscogsEffNet.mlmodelc ]        && cp -R Resources/DiscogsEffNet.mlmodelc "$RES/"
-[ -d Resources/MixFixer_ced_mini_44k.mlmodelc ] && cp -R Resources/MixFixer_ced_mini_44k.mlmodelc "$RES/"
+if [[ "${#MF_MODELS[@]}" -eq 1 ]]; then
+    cp -RL "${MF_MODELS[0]}" "$RES/$(basename "${MF_MODELS[0]}")"
+fi
 [ -f Resources/mel_filterbank_96x257.f32 ]     && cp Resources/mel_filterbank_96x257.f32 "$RES/"
 [ -f Resources/discogs_styles.txt ]            && cp Resources/discogs_styles.txt "$RES/"
 [ -f Resources/selftest_input.f32 ]            && cp Resources/selftest_input.f32 "$RES/"
@@ -101,8 +126,9 @@ xattr -rc "$APP_BUNDLE" 2>/dev/null || true
 echo "Built: $APP_BUNDLE"
 
 if [[ "$BUILD_FLAVOR" == "install" ]]; then
-    if [[ "${ALLOW_MISSING_MIXFIXER:-0}" != "1" && ! -d "$APP_BUNDLE/Contents/Resources/MixFixer_ced_mini_44k.mlmodelc" ]]; then
-        echo "ERROR: Refusing to install — $APP_BUNDLE/Contents/Resources/MixFixer_ced_mini_44k.mlmodelc is missing (set ALLOW_MISSING_MIXFIXER=1 to override)." >&2
+    collect_mixfixer_models "$APP_BUNDLE/Contents/Resources"
+    if [[ "${ALLOW_MISSING_MIXFIXER:-0}" != "1" && "${#MF_MODELS[@]}" -ne 1 ]]; then
+        echo "ERROR: Refusing to install — no valid $APP_BUNDLE/Contents/Resources/MixFixer_locked_ms_*.mlmodelc bundle found (set ALLOW_MISSING_MIXFIXER=1 to override)." >&2
         exit 1
     fi
     rm -rf "/Applications/$APP_NAME.app"

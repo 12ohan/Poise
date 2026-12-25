@@ -17,7 +17,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     private var clickMonitor: Any?
     private let spectrum = SpectrumAnalyzer()
     private var displayTimer: Timer?
-    /// Level 3 Neural Mastering EQ (Solo Pure-FP32 CED-Mini + Audio-Driven Track Lock).
+    /// Level 3 Neural Mastering EQ (Locked M/S v2 + Audio-Driven Track Lock).
     private lazy var mixFixer = MixFixerEngine(audio: audio)
     private var lastMixFixerTrackKey: String = ""
     private var lastCurveKey: String = ""
@@ -62,7 +62,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         mixFixer.onTrackBoundaryDetected = { [weak self] in
             self?.autoSelector.notifyAudioTrackBoundary()
         }
-        let savedStrength = UserDefaults.standard.object(forKey: mixFixerStrengthKey) as? Double ?? 0.60
+        let savedStrength = UserDefaults.standard.object(forKey: mixFixerStrengthKey) as? Double ?? Double(MixFixerEngine.defaultStrength)
         mixFixer.strength = Float(savedStrength)
         let savedMixFixerOn = UserDefaults.standard.object(forKey: mixFixerEnabledKey) as? Bool ?? true
         mixFixer.enabled = savedMixFixerOn
@@ -82,7 +82,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         audio.stop()
         if !didFlushForTermination {
             didFlushForTermination = true
-            mixFixer.telemetry.flush(synchronous: true)
+            mixFixer.telemetry?.flush(synchronous: true)
         }
     }
 
@@ -330,8 +330,8 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     }
 
     private func openTelemetryLog() {
-        mixFixer.telemetry.flush(synchronous: true)
-        let url = mixFixer.telemetry.logFileURL
+        mixFixer.telemetry?.flush(synchronous: true)
+        let url = mixFixer.telemetry?.logFileURL ?? ANETelemetryLogger.defaultLogFileURL
         if FileManager.default.fileExists(atPath: url.path) {
             NSWorkspace.shared.activateFileViewerSelecting([url])
         } else {
@@ -369,19 +369,39 @@ final class StatusBarController: NSObject, NSWindowDelegate {
             sampleRate: sr,
             freqs: vm.freqs
         )
+        if !audio.bypassed, let sidePreset = audio.resolvedSidePreset {
+            vm.sideResponseDB = FrequencyResponse.responseDB(
+                bands: sidePreset.bands,
+                globalGainDB: sidePreset.globalGainDB(sampleRate: sr),
+                sampleRate: sr,
+                freqs: vm.freqs
+            )
+        } else {
+            vm.sideResponseDB = []
+        }
         lastCurveKey = curveKey
     }
 
-    /// Cache key for the drawn curve. Includes profile, sample rate, seal trim, track LUFS offset,
-    /// loudness state, and Mix-Fixer gains.
+    /// Cache key for the drawn curve. Includes profile, sample rate, bypass, seal trim,
+    /// track LUFS offset, loudness state, and both Mid & Side Mix-Fixer gains.
     private var curveKey: String {
         let loudness = audio.loudnessState
         let sr = audio.currentSampleRate
         let resolvedGlobal = audio.resolvedPreset.globalGainDB(sampleRate: sr)
-        let mfGainsKey = audio.isMusicPresetActive
-            ? audio.mixFixerBands.map { String(format: "%.2f", Double($0.gain)) }.joined(separator: ",")
+        let mfMidKey = audio.isMusicPresetActive
+            ? audio.mixFixerMidGains.map { String(format: "%.2f", Double($0)) }.joined(separator: ",")
             : ""
-        let mfKey = String(format: "%d:%.3f:%@", audio.mixFixerActive ? 1 : 0, Double(audio.mixFixerHeadroomScale), mfGainsKey)
+        let mfSideKey = audio.isMusicPresetActive
+            ? audio.mixFixerSideGains.map { String(format: "%.2f", Double($0)) }.joined(separator: ",")
+            : ""
+        let mfKey = String(
+            format: "%d:%d:%.3f:%@|%@",
+            audio.bypassed ? 1 : 0,
+            audio.mixFixerActive ? 1 : 0,
+            Double(audio.mixFixerHeadroomScale),
+            mfMidKey,
+            mfSideKey
+        )
         let lowGainDB: Double = loudness?.lowGainDB ?? 0.0
         let highGainDB: Double = loudness?.highGainDB ?? 0.0
         return "\(audio.activePreset.name)|\(audio.activeProfile)|\(Int(sr.rounded()))|\(mfKey)|"
@@ -408,6 +428,19 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     private func syncVM(forceCurve: Bool = false) {
         syncPending = false
         syncVMNow(forceCurve: forceCurve)
+    }
+
+    /// Pure gate for `AutoPresetSelector.externalBoundaryDetectorActive` (`L3` + Fork 4 Option A):
+    /// only suppress `AutoPresetSelector`'s 60 s unreadable-source fallback while Mix-Fixer is
+    /// actively monitoring music (`audio.isMusicPresetActive && mixFixer.strength > 0.0001`).
+    nonisolated static func shouldEnableExternalBoundaryDetector(
+        mixFixerEnabled: Bool,
+        mixFixerLoaded: Bool,
+        mixFixerStrength: Float,
+        audioRunning: Bool,
+        isMusicPresetActive: Bool
+    ) -> Bool {
+        mixFixerEnabled && mixFixerLoaded && audioRunning && isMusicPresetActive && mixFixerStrength > 0.0001
     }
 
     private func syncVMNow(forceCurve: Bool) {
@@ -447,7 +480,13 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         vm.xm5SealTrimDB = Double(audio.xm5SealTrimDB)
         vm.canAdjustXM5SealTrim = (audio.activeProfile == .xm5)
 
-        autoSelector.externalBoundaryDetectorActive = mixFixer.enabled && mixFixer.isLoaded && audio.isRunning
+        autoSelector.externalBoundaryDetectorActive = Self.shouldEnableExternalBoundaryDetector(
+            mixFixerEnabled: mixFixer.enabled,
+            mixFixerLoaded: mixFixer.isLoaded,
+            mixFixerStrength: mixFixer.strength,
+            audioRunning: audio.isRunning,
+            isMusicPresetActive: audio.isMusicPresetActive
+        )
         mixFixer.syncPresetEligibility(notify: false)
         if autoSelector.lastStatus == .playing {
             let trackKey = "\(autoSelector.lastArtist ?? "")|\(autoSelector.lastTitle ?? "")"
@@ -455,18 +494,22 @@ final class StatusBarController: NSObject, NSWindowDelegate {
                 lastMixFixerTrackKey = trackKey
                 mixFixer.notifyTrackChanged(trackKey: trackKey)
             }
+        } else if !lastMixFixerTrackKey.isEmpty {
+            lastMixFixerTrackKey = ""
         }
         vm.mixFixerOn = mixFixer.enabled
         vm.mixFixerLoaded = mixFixer.isLoaded
         vm.mixFixerStrength = Double(mixFixer.strength)
         vm.mixFixerGainsDB = mixFixer.currentGainsDB
+        vm.mixFixerMidGainsDB = mixFixer.currentMidGainsDB
+        vm.mixFixerSideGainsDB = mixFixer.currentSideGainsDB
         vm.mixFixerSilent = mixFixer.isSilentHold
         vm.mixFixerPausedForNonMusic = mixFixer.isPausedForNonMusic
         vm.mixFixerPausePresetName = mixFixer.pauseReasonPresetName
         vm.mixFixerError = mixFixer.loadError
         vm.mixFixerLockState = mixFixer.lockState.rawValue
         vm.mixFixerLockProgress = mixFixer.lockProgressWindows
-        let tSnap = mixFixer.telemetry.currentSnapshot
+        let tSnap = mixFixer.telemetry?.currentSnapshot ?? ANETelemetryLogger.Snapshot()
         vm.telemetryANEMs = tSnap.p50ANEMs > 0 ? tSnap.p50ANEMs : tSnap.lastANEMs
         vm.telemetryGPUWatts = tSnap.gpuWatts
         vm.telemetryGPUThrottles = tSnap.totalGPUThrottles

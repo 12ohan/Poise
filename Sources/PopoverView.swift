@@ -356,9 +356,18 @@ struct PopoverView: View {
                             ))
                     }
 
+                    // Optional Side-channel response overlay (subtle dashed stroke when Mid != Side)
+                    if vm.sideResponseDB.count > 1 {
+                        eqCurveLinePath(values: vm.sideResponseDB, in: size)
+                            .stroke(
+                                Color(hex: 0x5AC8FA).opacity(0.68),
+                                style: StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round, dash: [3, 3])
+                            )
+                    }
+
                     // EQ frequency response area fill + glowing stroke + crisp highlight
                     if vm.responseDB.count > 1 {
-                        let line = eqCurveLinePath(in: size)
+                        let line = eqCurveLinePath(values: vm.responseDB, in: size)
                         eqCurveFillPath(from: line, in: size)
                             .fill(LinearGradient(
                                 colors: [accent.opacity(0.40), accent.opacity(0.03)],
@@ -410,16 +419,16 @@ struct PopoverView: View {
         return path
     }
 
-    private func eqCurveLinePath(in size: CGSize) -> Path {
+    private func eqCurveLinePath(values: [Double], in size: CGSize) -> Path {
         var line = Path()
-        let count = vm.responseDB.count
+        let count = values.count
         guard count > 1, size.width > 0, size.height > 0 else { return line }
         let dbRange: CGFloat = 15
         let halfH = size.height / 2
         let scaleY = halfH - 8
         func point(_ i: Int) -> CGPoint {
             let x = size.width * CGFloat(i) / CGFloat(count - 1)
-            let db = CGFloat(vm.responseDB[i])
+            let db = CGFloat(values[i])
             var y = halfH - (db / dbRange) * scaleY
             y = max(3, min(size.height - 3, y))
             return CGPoint(x: x, y: y)
@@ -536,7 +545,7 @@ struct PopoverView: View {
                         if vm.mixFixerOn && vm.telemetryANEMs > 0 {
                             Text(String(format: "%.1f ms", vm.telemetryANEMs))
                                 .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(vm.telemetryANEMs > 15 ? Color(hex: 0xFFB02E) : Color(hex: 0x35C759))
+                                .foregroundStyle(vm.telemetryANEMs > 25 ? Color(hex: 0xFFB02E) : Color(hex: 0x35C759))
                                 .padding(.horizontal, 5).padding(.vertical, 1.5)
                                 .background(Capsule().fill(.white.opacity(0.10)))
                         }
@@ -555,7 +564,7 @@ struct PopoverView: View {
             }
 
             if vm.mixFixerOn {
-                // Strength slider (clamps raw predicted gains to ±3.5 dB before scaling by strength)
+                // Strength slider (scales F-14 capped 16-band M/S gains: -8.0 ... +3.5/+5.5 dB)
                 HStack(spacing: 8) {
                     Text("Strength")
                         .font(.system(size: 9.5, weight: .medium))
@@ -576,33 +585,16 @@ struct PopoverView: View {
                         .frame(width: 32, alignment: .trailing)
                 }
 
-                // Live 8-band bidirectional gain delta meter (±3.5 dB clamp)
+                // Live 16-band paired Mid + Side bidirectional gain meter (F-14: +5.5 dB / -8.0 dB)
                 HStack(spacing: 4) {
                     ForEach(0..<8, id: \.self) { idx in
-                        let g = idx < vm.mixFixerGainsDB.count ? vm.mixFixerGainsDB[idx] : 0
-                        let norm = min(1.0, abs(Double(g)) / 3.5)
+                        let gMid = idx < vm.mixFixerMidGainsDB.count ? Double(vm.mixFixerMidGainsDB[idx]) : 0.0
+                        let gSide = idx < vm.mixFixerSideGainsDB.count ? Double(vm.mixFixerSideGainsDB[idx]) : 0.0
                         let label = MixFixerEngine.bandSpecs[idx].name
                         VStack(spacing: 2) {
-                            ZStack(alignment: g >= 0 ? .bottom : .top) {
-                                RoundedRectangle(cornerRadius: 2)
-                                    .fill(.white.opacity(0.08))
-                                    .frame(width: 10, height: 22)
-                                VStack(spacing: 0) {
-                                    if g >= 0 {
-                                        Spacer(minLength: 0)
-                                        RoundedRectangle(cornerRadius: 1.5)
-                                            .fill(accent)
-                                            .frame(width: 8, height: max(1, CGFloat(norm) * 11))
-                                        Color.clear.frame(height: 11)
-                                    } else {
-                                        Color.clear.frame(height: 11)
-                                        RoundedRectangle(cornerRadius: 1.5)
-                                            .fill(Color(hex: 0x5AC8FA))
-                                            .frame(width: 8, height: max(1, CGFloat(norm) * 11))
-                                        Spacer(minLength: 0)
-                                    }
-                                }
-                                .frame(height: 22)
+                            HStack(spacing: 2) {
+                                gainMiniBar(gainDB: gMid, boostColor: accent, cutColor: Color(hex: 0x5AC8FA))
+                                gainMiniBar(gainDB: gSide, boostColor: Color(hex: 0xFFD60A), cutColor: Color(hex: 0xBF5AF2))
                             }
                             Text(label)
                                 .font(.system(size: 7.5, weight: .medium, design: .monospaced))
@@ -611,7 +603,7 @@ struct PopoverView: View {
                         .frame(maxWidth: .infinity)
                     }
                 }
-                .opacity(vm.mixFixerPausedForNonMusic ? 0.35 : 1.0)
+                .opacity((!vm.isRunning || vm.mixFixerPausedForNonMusic || vm.mixFixerStrength <= 0.0001) ? 0.35 : 1.0)
             }
         }
         .padding(.horizontal, 11).padding(.vertical, 8)
@@ -620,11 +612,41 @@ struct PopoverView: View {
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(.white.opacity(0.07), lineWidth: 0.7))
     }
 
+    private func gainMiniBar(gainDB: Double, boostColor: Color, cutColor: Color) -> some View {
+        let boostScale = FrequencyResponse.f14HighMaxBoostDB // +5.5 dB full scale
+        let cutScale = abs(FrequencyResponse.f14MinCutDB)    // -8.0 dB full scale
+        let norm = gainDB >= 0
+            ? min(1.0, gainDB / boostScale)
+            : min(1.0, abs(gainDB) / cutScale)
+        return ZStack {
+            RoundedRectangle(cornerRadius: 1.5)
+                .fill(.white.opacity(0.08))
+                .frame(width: 6, height: 22)
+            VStack(spacing: 0) {
+                if gainDB >= 0 {
+                    Spacer(minLength: 0)
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(boostColor)
+                        .frame(width: 4.5, height: max(1, CGFloat(norm) * 11))
+                    Color.clear.frame(height: 11)
+                } else {
+                    Color.clear.frame(height: 11)
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(cutColor)
+                        .frame(width: 4.5, height: max(1, CGFloat(norm) * 11))
+                    Spacer(minLength: 0)
+                }
+            }
+            .frame(height: 22)
+        }
+    }
+
     private var mixFixerSubtitle: String {
         if let err = vm.mixFixerError { return "Error: \(err)" }
-        if !vm.mixFixerOn { return "off · Solo CED-Mini (Track-Lock)" }
+        if !vm.mixFixerOn { return "off · Locked M/S v2 (Track-Lock)" }
         if !vm.mixFixerLoaded { return "Loading CoreML model…" }
         if !vm.isRunning { return "Ready (enable EQ to run)" }
+        if vm.mixFixerStrength <= 0.0001 { return "Idle (strength 0%)" }
         if vm.mixFixerPausedForNonMusic {
             if vm.mixFixerPausePresetName == EQPreset.voice.name {
                 return "Paused on Speech (music only)"
@@ -651,7 +673,7 @@ struct PopoverView: View {
         default:
             stateLabel = "Flushing"
         }
-        return String(format: "CED-Mini · %@ · %+.1f / %+.1f dB", stateLabel, hi, lo)
+        return String(format: "Locked M/S v2 · %@ · %+.1f / %+.1f dB", stateLabel, hi, lo)
     }
 
     // MARK: Preset chips (glass capsules)

@@ -87,12 +87,43 @@ GUARD_OUT="$("$GUARD_DIR/build.sh" install 2>&1)"
 GUARD_RC=$?
 set -e
 if [[ "$GUARD_RC" -eq 0 ]]; then
-    echo "GUARD FAIL: build.sh install succeeded despite missing Resources/MixFixer_ced_mini_44k.mlmodelc" >&2
+    echo "GUARD FAIL: build.sh install succeeded despite missing Resources/MixFixer_locked_ms_*.mlmodelc" >&2
     exit 1
 fi
-if ! grep -q "MixFixer_ced_mini_44k.mlmodelc" <<<"$GUARD_OUT"; then
-    echo "GUARD FAIL: build.sh install error output did not mention MixFixer_ced_mini_44k.mlmodelc:" >&2
+if ! grep -q "MixFixer_locked_ms_\*.mlmodelc" <<<"$GUARD_OUT"; then
+    echo "GUARD FAIL: build.sh install error output did not mention MixFixer_locked_ms_*.mlmodelc:" >&2
     echo "$GUARD_OUT" >&2
     exit 1
 fi
-echo "[OK] build.sh install fail-loud guard verified (exit=$GUARD_RC, /Applications untouched)."
+
+# Invalid (empty) bundle must fail loud.
+mkdir -p "$GUARD_DIR/Resources/MixFixer_locked_ms_empty.mlmodelc"
+set +e
+INVALID_OUT="$("$GUARD_DIR/build.sh" install 2>&1)"
+INVALID_RC=$?
+set -e
+if [[ "$INVALID_RC" -eq 0 ]]; then
+    echo "GUARD FAIL: build.sh install succeeded with empty/invalid MixFixer_locked_ms_*.mlmodelc" >&2
+    exit 1
+fi
+rm -rf "$GUARD_DIR/Resources/MixFixer_locked_ms_empty.mlmodelc"
+
+# Multiple valid bundles must fail loud.
+mkdir -p "$GUARD_DIR/Resources/MixFixer_locked_ms_v2_bal_44k.mlmodelc"
+mkdir -p "$GUARD_DIR/Resources/MixFixer_locked_ms_v2_bold_44k.mlmodelc"
+: > "$GUARD_DIR/Resources/MixFixer_locked_ms_v2_bal_44k.mlmodelc/coremldata.bin"
+: > "$GUARD_DIR/Resources/MixFixer_locked_ms_v2_bold_44k.mlmodelc/model.mil"
+set +e
+DUP_OUT="$("$GUARD_DIR/build.sh" install 2>&1)"
+DUP_RC=$?
+set -e
+if [[ "$DUP_RC" -eq 0 ]]; then
+    echo "GUARD FAIL: build.sh install succeeded with multiple MixFixer_locked_ms_*.mlmodelc bundles" >&2
+    exit 1
+fi
+if ! grep -q "multiple MixFixer_locked_ms_\*.mlmodelc" <<<"$DUP_OUT"; then
+    echo "GUARD FAIL: duplicate bundle error did not mention multiple MixFixer_locked_ms_*.mlmodelc:" >&2
+    echo "$DUP_OUT" >&2
+    exit 1
+fi
+echo "[OK] build.sh install fail-loud guards verified (missing=$GUARD_RC, invalid=$INVALID_RC, duplicate=$DUP_RC, /Applications untouched)."
