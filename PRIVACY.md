@@ -10,7 +10,7 @@ Poise requests Audio Recording permission so it can capture system audio, apply 
 
 ## Now-playing information
 
-When automatic preset selection is enabled, Poise may read the title, artist, playback state, and album artwork of the media currently playing in supported apps and browsers (Spotify, Apple Music, and regular YouTube tabs in Chrome, Safari, Arc, Brave, and Edge). Depending on the active source, this information may be obtained through macOS Automation (`osascript`), the Spotify Web API, MusicBrainz, or the Apple iTunes Search API.
+When automatic preset selection is enabled, Poise may read the title, artist, playback state, and album artwork of the media currently playing in supported apps and browsers (Spotify, Apple Music, and regular YouTube tabs in Chrome, Safari, Arc, Brave, and Edge). Depending on the active source, this information may be obtained through in-process macOS Automation (`OSAKit`), macOS media playback notifications, the Spotify Web API, MusicBrainz, or the Apple iTunes Search API.
 
 Track and artist names may be sent to MusicBrainz and the Apple iTunes Search API to look up genre and artwork metadata. These services process requests under their own privacy policies and terms. Poise does not operate an analytics or tracking server and the developer does not receive these requests.
 

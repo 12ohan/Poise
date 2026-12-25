@@ -3,8 +3,8 @@ import Foundation
 /// Awaits `operation`, but stops waiting after `seconds` and answers nil.
 ///
 /// Unlike an uncancelled detached race, timing out immediately cancels `operation`'s Task so
-/// cooperative workers (such as `AppleScriptRunner`'s child `Process` cancellation handler)
-/// terminate hung subprocesses instead of piling up in the background (RT-7).
+/// cooperative workers (such as `AppleScriptRunner`'s queued cancellation handler)
+/// skip executing stale requests in the background (RT-7).
 func boundedRead<T: Sendable>(seconds: TimeInterval,
                               _ operation: @escaping @Sendable () async -> T?) async -> T? {
     await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
