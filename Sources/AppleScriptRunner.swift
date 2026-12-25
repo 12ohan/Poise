@@ -1,3 +1,4 @@
+import Carbon.OpenScripting
 import Foundation
 import OSAKit
 
@@ -24,6 +25,11 @@ enum AppleScriptResult: Equatable, Sendable {
 enum AppleScriptRunner {
     static let defaultTimeout: TimeInterval = 3.0
     private static let maxInFlightPerTarget = 2
+    private static let fallbackLock = NSLock()
+    /// Non-UI active proc installed on each background lane's `OSALanguageInstance` so
+    /// AppleScript execution on background GCD queues never invokes `AEDefaultActiveProc` ->
+    /// `HIToolbox` `WNEInternal` (which stalls on worker threads without UI events).
+    private static let backgroundOSAActiveProc: OSAActiveUPP = { _ in OSErr(noErr) }
 
     private final class TargetLane: @unchecked Sendable {
         let queue: DispatchQueue
@@ -57,6 +63,7 @@ enum AppleScriptRunner {
             if let languageInstance { return languageInstance }
             guard let appleScript = OSALanguage(forName: "AppleScript") else { return nil }
             let instance = OSALanguageInstance(language: appleScript)
+            _ = OSASetActiveProc(instance.componentInstance, AppleScriptRunner.backgroundOSAActiveProc, nil)
             languageInstance = instance
             return instance
         }
@@ -188,15 +195,17 @@ enum AppleScriptRunner {
                 return .success(descriptor?.stringValue ?? "")
             }
 
-            guard let script = NSAppleScript(source: effectiveSource) else {
-                return .otherError(-1, "Failed to initialize NSAppleScript")
+            return fallbackLock.withLock {
+                guard let script = NSAppleScript(source: effectiveSource) else {
+                    return .otherError(-1, "Failed to initialize NSAppleScript")
+                }
+                var errorInfo: NSDictionary?
+                let descriptor = script.executeAndReturnError(&errorInfo)
+                if let err = errorInfo {
+                    return parseErrorInfo(err)
+                }
+                return .success(descriptor.stringValue ?? "")
             }
-            var errorInfo: NSDictionary?
-            let descriptor = script.executeAndReturnError(&errorInfo)
-            if let err = errorInfo {
-                return parseErrorInfo(err)
-            }
-            return .success(descriptor.stringValue ?? "")
         }
     }
 

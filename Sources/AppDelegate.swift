@@ -5,6 +5,7 @@ import Darwin
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var controller: StatusBarController?
     private var signalSources: [DispatchSourceSignal] = []
+    private var legacyLaunchObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installTerminationSignalHandlers()
@@ -12,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        installLegacySiblingLaunchObserver()
         self.controller = StatusBarController()
         if !UserDefaults.standard.bool(forKey: StatusBarController.onboardingKey) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
@@ -26,6 +28,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let observer = legacyLaunchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            legacyLaunchObserver = nil
+        }
         // RT-8 / RT-9: Tear down global muted tap unconditionally and flush telemetry synchronously.
         controller?.shutdownForTermination()
     }
@@ -33,6 +39,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Legacy pre-rename bundle identifiers that also create global `.mutedWhenTapped`
     /// Core Audio process taps and must be terminated before Poise starts `AudioEngine`.
     static let legacySiblingBundleIDs: [String] = ["com.gokturkgocen.Eqlume"]
+
+    static func isLegacySiblingBundleID(_ bundleID: String?) -> Bool {
+        guard let bundleID, !bundleID.isEmpty else { return false }
+        return legacySiblingBundleIDs.contains(bundleID)
+    }
+
+    private func installLegacySiblingLaunchObserver() {
+        let center = NSWorkspace.shared.notificationCenter
+        legacyLaunchObserver = center.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            MainActor.assumeIsolated {
+                self?.handleLateLaunchedApplication(app)
+            }
+        }
+    }
+
+    private func handleLateLaunchedApplication(_ app: NSRunningApplication) {
+        let pid = app.processIdentifier
+        guard pid != getpid(),
+              !Self.isProcessGone(app),
+              Self.isLegacySiblingBundleID(app.bundleIdentifier) else { return }
+
+        NSLog("Poise: terminating late-launched legacy sibling %@ (pid %d)", app.bundleIdentifier ?? "unknown", pid)
+        if !app.terminate() {
+            _ = kill(pid, SIGTERM)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            guard !Self.isProcessGone(app) else { return }
+            _ = kill(pid, SIGTERM)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                guard !Self.isProcessGone(app) else { return }
+                NSLog("Poise: force-killing unresponsive late-launched legacy sibling (pid %d)", pid)
+                _ = app.forceTerminate()
+                _ = kill(pid, SIGKILL)
+            }
+        }
+    }
 
     struct SiblingProcess: Equatable, Sendable {
         let pid: pid_t
@@ -194,7 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Route POSIX SIGTERM/SIGINT through NSApp.terminate so graceful `kill -TERM` triggers
     /// `applicationWillTerminate(_:)` -> unconditional process-tap teardown and synchronous disk flush.
-    /// Also ignore `SIGPIPE` so an early child-process pipe close can never terminate the app.
+    /// Also ignore `SIGPIPE` so a closed socket or pipe write can never terminate the app.
     private func installTerminationSignalHandlers() {
         signal(SIGPIPE, SIG_IGN)
         for sig in [SIGTERM, SIGINT] {

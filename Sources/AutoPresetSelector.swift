@@ -23,13 +23,16 @@ extension AudioEngine: PresetAudioTarget {}
 ///   2. Event-driven native players (Spotify without OAuth & Apple Music):
 ///      - Subscribes to `DistributedNotificationCenter` (`com.spotify.client.PlaybackStateChanged`
 ///        and `com.apple.Music.playerInfo`) for zero-polling instant metadata updates,
-///        with at most a single one-shot in-process `NSAppleScript` query on initial attach.
+///        with at most a single one-shot in-process `OSAScript` (`OSAKit`) query on initial attach.
 ///   3. Active browser tabs (Chrome, Arc, Brave, Edge, Safari):
-///      - Queried via in-process `NSAppleScript` ONLY when that exact browser is actively
+///      - Queried via in-process `OSAScript` (`OSAKit`) ONLY when that exact browser is actively
 ///        outputting Core Audio, with 4–5 s polling backoff (re-checked early on
 ///        `notifyAudioTrackBoundary()`).
 ///
-/// All polling is suspended completely while the screen is locked or the display/system sleeps.
+/// Polling is suspended completely while the screen is locked or the display/system sleeps;
+/// passive distributed player notifications continue switching presets while locked or display-off
+/// (with artwork fetches suppressed and Core Audio confirmation required), and stop completely
+/// on system sleep.
 @available(macOS 14.2, *)
 @MainActor
 final class AutoPresetSelector {
@@ -71,6 +74,11 @@ final class AutoPresetSelector {
     private let sourceCandidatesProvider: () -> [(bundle: String, priority: Int)]
     private let nowProvider: () -> Date
     private let skipNetworkLookups: Bool
+    private let startPollingLoop: Bool
+    private let spotifyConnectedProvider: (() -> Bool)?
+    private let spotifyCurrentlyPlayingProvider: (@MainActor () async -> NowPlayingSnapshot?)?
+    private let spotifyQueueProvider: (@MainActor () async -> QueueSnapshot?)?
+    private let artworkFetcher: (@Sendable (String, String) async -> String?)?
     private let observerBag = ObserverBag()
     private let genreLookup = GenreLookupService()
     private let musicBrainz = MusicBrainzService()
@@ -80,6 +88,8 @@ final class AutoPresetSelector {
     private var genreClassifier: GenreClassifier?
     private var classifierLoadTask: Task<GenreClassifier?, Never>?
     private var resolveTask: Task<Void, Never>?
+    private var spotifyAPITask: Task<Void, Never>?
+    private var spotifyAPITaskID: UUID?
     private var prefetchTask: Task<Void, Never>?
     private var speechMonitorTask: Task<Void, Never>?
     private var speechOverrideOriginalPreset: EQPreset?
@@ -94,8 +104,10 @@ final class AutoPresetSelector {
     private var cachedEventTracks: [String: CachedEventTrack] = [:]
     private var eventDrivenInitialQueryDone: Set<String> = []
     private var eventDrivenPausedBundles: Set<String> = []
+    private var eventDrivenEpoch: [String: UInt64] = [:]
     private var lastBrowserPollAt: [String: Date] = [:]
     private var cachedBrowserTracks: [String: NowPlayingTrack] = [:]
+    private var lastActiveSourceBundle: String?
     private var lastSpotifyAPIPollAt: Date = .distantPast
     private var isTickRunning: Bool = false
 
@@ -106,7 +118,10 @@ final class AutoPresetSelector {
     // Spotify OAuth / Web API queue pre-fetch
     lazy var spotifyAuth = SpotifyAuth()
     private lazy var spotifyAPI = SpotifyAPI(auth: spotifyAuth)
-    private var isSpotifyWebAPIConnected: Bool { !skipNetworkLookups && spotifyAuth.isConnected }
+    private var isSpotifyWebAPIConnected: Bool {
+        if let provider = spotifyConnectedProvider { return provider() }
+        return !skipNetworkLookups && spotifyAuth.isConnected
+    }
 
     private var task: Task<Void, Never>?
     private var lastTrackIdentity: String?
@@ -129,6 +144,9 @@ final class AutoPresetSelector {
         lastTrackIdentity = nil
         resolveTask?.cancel()
         resolveTask = nil
+        cancelSpotifyAPITask()
+        audioClassifyTask?.cancel()
+        audioClassifyTask = nil
         prefetchTask?.cancel()
         prefetchTask = nil
         speechMonitorTask?.cancel()
@@ -136,6 +154,8 @@ final class AutoPresetSelector {
         speechOverrideOriginalPreset = nil
         nextTrackID = nil
         nextTrackPreset = nil
+        nextTrackInfo = nil
+        lastSpotifyAPIPollAt = .distantPast
         if cachedEventTracks.isEmpty {
             eventDrivenInitialQueryDone.removeAll()
         }
@@ -199,6 +219,10 @@ final class AutoPresetSelector {
         }
     }
 
+    private static func queryCurrentScreenLockedState() -> Bool {
+        (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+    }
+
     convenience init(audio: AudioEngine) {
         self.init(
             audio: audio as PresetAudioTarget,
@@ -215,7 +239,9 @@ final class AutoPresetSelector {
             nowProvider: Date.init,
             distributedNotificationCenter: DistributedNotificationCenter.default(),
             workspaceNotificationCenter: NSWorkspace.shared.notificationCenter,
-            skipNetworkLookups: false
+            skipNetworkLookups: false,
+            initialScreenLocked: Self.queryCurrentScreenLockedState(),
+            startPollingLoop: true
         )
     }
 
@@ -226,13 +252,25 @@ final class AutoPresetSelector {
         nowProvider: @escaping () -> Date = Date.init,
         distributedNotificationCenter: NotificationCenter? = DistributedNotificationCenter.default(),
         workspaceNotificationCenter: NotificationCenter? = NSWorkspace.shared.notificationCenter,
-        skipNetworkLookups: Bool = false
+        skipNetworkLookups: Bool = false,
+        initialScreenLocked: Bool = false,
+        startPollingLoop: Bool = true,
+        spotifyConnectedProvider: (() -> Bool)? = nil,
+        spotifyCurrentlyPlayingProvider: (@MainActor () async -> NowPlayingSnapshot?)? = nil,
+        spotifyQueueProvider: (@MainActor () async -> QueueSnapshot?)? = nil,
+        artworkFetcher: (@Sendable (String, String) async -> String?)? = nil
     ) {
         self.audio = audio
         self.providers = providers
         self.sourceCandidatesProvider = sourceCandidatesProvider
         self.nowProvider = nowProvider
         self.skipNetworkLookups = skipNetworkLookups
+        self.isScreenLocked = initialScreenLocked
+        self.startPollingLoop = startPollingLoop
+        self.spotifyConnectedProvider = spotifyConnectedProvider
+        self.spotifyCurrentlyPlayingProvider = spotifyCurrentlyPlayingProvider
+        self.spotifyQueueProvider = spotifyQueueProvider
+        self.artworkFetcher = artworkFetcher
         installObservers(
             distributedCenter: distributedNotificationCenter,
             workspaceCenter: workspaceNotificationCenter
@@ -333,22 +371,62 @@ final class AutoPresetSelector {
         }
     }
 
+    private func bumpEventDrivenEpoch(for bundleID: String) {
+        eventDrivenEpoch[bundleID, default: 0] &+= 1
+    }
+
+    private func bumpAllEventDrivenEpochs() {
+        for bundleID in Set(eventDrivenEpoch.keys).union(DistributedPlayerNotification.eventDrivenBundleIDs) {
+            eventDrivenEpoch[bundleID, default: 0] &+= 1
+        }
+    }
+
+    private func cancelSpotifyAPITask() {
+        spotifyAPITask?.cancel()
+        spotifyAPITask = nil
+        spotifyAPITaskID = nil
+    }
+
+    private func startSpotifyAPITask() -> Task<Void, Never> {
+        cancelSpotifyAPITask()
+        let runID = UUID()
+        spotifyAPITaskID = runID
+        let created = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.spotifyAPITaskID == runID {
+                    self.spotifyAPITask = nil
+                    self.spotifyAPITaskID = nil
+                }
+            }
+            await self.tickSpotifyAPI(runID: runID)
+        }
+        spotifyAPITask = created
+        return created
+    }
+
     private func updateSuspensionState(
         screenLocked: Bool? = nil,
         systemAsleep: Bool? = nil,
         displayAsleep: Bool? = nil
     ) {
         let wasSuspended = isSuspended
+        let wasSystemAsleep = isSystemAsleep
         if let screenLocked { isScreenLocked = screenLocked }
         if let systemAsleep { isSystemAsleep = systemAsleep }
         if let displayAsleep { isDisplayAsleep = displayAsleep }
         let nowSuspended = isSuspended
 
-        guard nowSuspended != wasSuspended else { return }
-        if nowSuspended {
+        if nowSuspended != wasSuspended {
+            if nowSuspended {
+                suspendPolling()
+            } else {
+                resumeAfterSuspension()
+            }
+        } else if !wasSystemAsleep && isSystemAsleep {
+            // Escalating from lock/display-sleep to full system sleep must cancel any
+            // passive push-initiated work (F-01 Option B).
             suspendPolling()
-        } else {
-            resumeAfterSuspension()
         }
     }
 
@@ -357,12 +435,14 @@ final class AutoPresetSelector {
         task = nil
         resolveTask?.cancel()
         resolveTask = nil
+        cancelSpotifyAPITask()
         audioClassifyTask?.cancel()
         audioClassifyTask = nil
         prefetchTask?.cancel()
         prefetchTask = nil
         speechMonitorTask?.cancel()
         speechMonitorTask = nil
+        speechOverrideOriginalPreset = nil
         unreadableClassifyTask?.cancel()
         unreadableClassifyTask = nil
         unreadableClassifyRunID = nil
@@ -370,11 +450,21 @@ final class AutoPresetSelector {
     }
 
     private func resumeAfterSuspension() {
+        forgetTrackIdentity()
+        cancelUnreadableClassification()
+        cancelSpotifyAPITask()
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        nextTrackID = nil
+        nextTrackPreset = nil
+        nextTrackInfo = nil
         cachedEventTracks.removeAll()
         eventDrivenInitialQueryDone.removeAll()
         eventDrivenPausedBundles.removeAll()
+        bumpAllEventDrivenEpochs()
         lastBrowserPollAt.removeAll()
         cachedBrowserTracks.removeAll()
+        lastActiveSourceBundle = nil
         lastSpotifyAPIPollAt = .distantPast
         DetectionLog.note("resumed")
         if enabled {
@@ -383,7 +473,7 @@ final class AutoPresetSelector {
     }
 
     private func startPolling() {
-        guard enabled, !isSuspended else { return }
+        guard enabled, !isSuspended, startPollingLoop else { return }
         task?.cancel()
         task = Task { [weak self] in
             // Immediate first tick so user doesn't wait.
@@ -402,6 +492,7 @@ final class AutoPresetSelector {
         task = nil
         resolveTask?.cancel()
         resolveTask = nil
+        cancelSpotifyAPITask()
         audioClassifyTask?.cancel()
         audioClassifyTask = nil
         prefetchTask?.cancel()
@@ -413,8 +504,10 @@ final class AutoPresetSelector {
         cachedEventTracks.removeAll()
         eventDrivenInitialQueryDone.removeAll()
         eventDrivenPausedBundles.removeAll()
+        bumpAllEventDrivenEpochs()
         lastBrowserPollAt.removeAll()
         cachedBrowserTracks.removeAll()
+        lastActiveSourceBundle = nil
         lastSpotifyAPIPollAt = .distantPast
         lastTrackIdentity = nil
         nextTrackID = nil
@@ -491,12 +584,20 @@ final class AutoPresetSelector {
     }
 
     /// Looks up cover art in the background and applies it only if the same track is still
-    /// playing. An artist is not required: a title-only search still finds the release.
+    /// playing and the display is awake/unlocked. An artist is not required: a title-only
+    /// search still finds the release.
     private func fetchArtwork(artist: String, title: String, identity: String) {
+        guard !isSuspended else { return }
+        let customFetcher = artworkFetcher
         Task { [weak self] in
-            guard let self else { return }
-            let url = await self.genreLookup.artworkURL(artist: artist, title: title)
-            guard let url, self.lastTrackIdentity == identity else { return }
+            guard let self, !self.isSuspended else { return }
+            let url: String?
+            if let customFetcher {
+                url = await customFetcher(artist, title)
+            } else {
+                url = await self.genreLookup.artworkURL(artist: artist, title: title)
+            }
+            guard let url, !self.isSuspended, self.lastTrackIdentity == identity else { return }
             self.lastArtworkURL = url
             self.onStatusChange?()
         }
@@ -769,7 +870,7 @@ final class AutoPresetSelector {
             var delaySec: Double = 10.0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
-                guard let self, !Task.isCancelled, self.enabled,
+                guard let self, !Task.isCancelled, self.enabled, !self.isSystemAsleep,
                       self.lastTrackIdentity == identity else { return }
                 guard let handle = self.audio.analysisRingHandle else {
                     delaySec = 10.0
@@ -781,7 +882,7 @@ final class AutoPresetSelector {
                     guard GenreClassifier.monoRMS(samples) >= GenreClassifier.silenceRMSThreshold else { return nil }
                     return GenreClassifier.runSpeechGate(samples: samples, inputRate: handle.sampleRate)
                 }.value
-                guard !Task.isCancelled, self.enabled, self.lastTrackIdentity == identity else { return }
+                guard !Task.isCancelled, self.enabled, !self.isSystemAsleep, self.lastTrackIdentity == identity else { return }
 
                 if let gate {
                     if gate.isSpeech {
@@ -828,7 +929,7 @@ final class AutoPresetSelector {
         audioClassifyTask = Task { [weak self] in
             // Let ~4.5s of the current track accumulate in the analysis ring.
             try? await Task.sleep(nanoseconds: 4_500_000_000)
-            guard let self, !Task.isCancelled, self.enabled else { return }
+            guard let self, !Task.isCancelled, self.enabled, !self.isSystemAsleep else { return }
             guard self.lastTrackIdentity == identity else { return }   // track changed → abort
             guard let handle = self.audio.analysisRingHandle else { return }
             // Offload 768 KB ring snapshot + RMS check OFF @MainActor (E2E-5 / Report 2 #1).
@@ -838,11 +939,12 @@ final class AutoPresetSelector {
                 let rms = GenreClassifier.monoRMS(samples)
                 return (samples, handle.sampleRate, rms)
             }.value
-            guard !Task.isCancelled, self.enabled, self.lastTrackIdentity == identity else { return }
+            guard !Task.isCancelled, self.enabled, !self.isSystemAsleep, self.lastTrackIdentity == identity else { return }
             // E2E-5: Never classify digital silence as EDM; stay neutral and let speech monitor track playback.
             guard let snap, snap.rms >= GenreClassifier.silenceRMSThreshold else { return }
 
             guard let clf = await self.ensureClassifier() else {
+                guard !Task.isCancelled, self.enabled, !self.isSystemAsleep, self.lastTrackIdentity == identity else { return }
                 self.applyIfChanged(.natural)
                 self.lastDetection = "\(prefix) [no catalog, no classifier] → \(EQPreset.natural.name)"
                 self.lastSourceKind = .catalog
@@ -851,7 +953,7 @@ final class AutoPresetSelector {
                 return
             }
             let result = await clf.classify(samples: snap.samples, inputRate: snap.rate, allowVoice: allowVoice)
-            guard !Task.isCancelled, self.enabled, self.lastTrackIdentity == identity else { return }
+            guard !Task.isCancelled, self.enabled, !self.isSystemAsleep, self.lastTrackIdentity == identity else { return }
             guard let r = result, r.isReliable else {
                 self.applyIfChanged(.natural)
                 self.lastGenreLabelOverride = "Genre uncertain"
@@ -898,28 +1000,42 @@ final class AutoPresetSelector {
     }
 
     func handleDistributedPlayerEvent(_ event: DistributedPlayerEvent) {
-        guard enabled, !isSuspended else { return }
+        // F-01 Option B: Passive push notifications continue switching presets while locked
+        // or display-off (headphone listening), and stop completely on system sleep.
+        guard enabled, !isSystemAsleep else { return }
         let now = nowProvider()
 
         switch event {
         case .playing(let track):
             let bundle = track.sourceBundleID
+            bumpEventDrivenEpoch(for: bundle)
             cachedEventTracks[bundle] = CachedEventTrack(track: track, receivedAt: now)
             eventDrivenInitialQueryDone.insert(bundle)
             eventDrivenPausedBundles.remove(bundle)
 
             let candidates = activeSourceCandidates()
+            // D-07: Require Core Audio confirmation before eager resolution so remote
+            // Spotify Connect never flashes or triggers lookups while local audio is idle.
+            guard candidates.contains(where: { $0.bundle == bundle }) else {
+                DetectionLog.note("event=\(bundle) state=playing deferred(no-coreaudio)")
+                return
+            }
+
             let myPriority = Self.eventDrivenPriority(for: bundle)
-            if let top = candidates.first, top.bundle != bundle, top.priority > myPriority {
+            if let top = candidates.first(where: { !eventDrivenPausedBundles.contains($0.bundle) }),
+               top.bundle != bundle, top.priority > myPriority {
                 return
             }
 
             if bundle == "com.spotify.client" && isSpotifyWebAPIConnected {
-                lastSpotifyAPIPollAt = .distantPast
-                Task { [weak self] in await self?.tickSpotifyAPI(candidates: candidates) }
+                lastActiveSourceBundle = bundle
+                lastSpotifyAPIPollAt = now
+                DetectionLog.note("event=\(bundle) state=playing path=spotify-api")
+                _ = startSpotifyAPITask()
                 return
             }
 
+            lastActiveSourceBundle = bundle
             lastAnsweredBy = bundle
             DetectionLog.note("event=\(bundle) state=playing")
             guard let pending = beginResolvingTrack(track) else { return }
@@ -928,17 +1044,50 @@ final class AutoPresetSelector {
                     track,
                     identity: pending.identity,
                     app: pending.app,
-                    prefix: pending.prefix
+                    prefix: pending.prefix,
+                    allowWhileDisplaySuspended: true
                 )
             }
 
+        case .playingUnreadable(let bundleID):
+            bumpEventDrivenEpoch(for: bundleID)
+            cachedEventTracks.removeValue(forKey: bundleID)
+            eventDrivenPausedBundles.remove(bundleID)
+            eventDrivenInitialQueryDone.insert(bundleID)
+            if bundleID == "com.spotify.client" {
+                cancelSpotifyAPITask()
+            }
+            DetectionLog.note("event=\(bundleID) state=playingUnreadable")
+
+            if lastSourceApp == shortAppName(bundleID) {
+                forgetTrackIdentity()
+                let appName = shortAppName(bundleID)
+                let preset = mapBundleToPreset(bundleID)
+                applyIfChanged(preset)
+                lastSourceApp = appName
+                lastArtist = nil
+                lastTitle = nil
+                lastArtworkURL = nil
+                lastSourceKind = nil
+                lastStatus = .unreadable
+                lastGenreLabelOverride = nil
+                lastDetection = "\(appName) → \(preset.name)"
+                onStatusChange?()
+            }
+
         case .pausedOrStopped(let bundleID):
+            bumpEventDrivenEpoch(for: bundleID)
             cachedEventTracks.removeValue(forKey: bundleID)
             eventDrivenPausedBundles.insert(bundleID)
             eventDrivenInitialQueryDone.insert(bundleID)
+            if bundleID == "com.spotify.client" {
+                cancelSpotifyAPITask()
+            }
             DetectionLog.note("event=\(bundleID) state=pausedOrStopped")
 
-            let otherCandidates = activeSourceCandidates().filter { $0.bundle != bundleID }
+            let otherCandidates = activeSourceCandidates().filter {
+                $0.bundle != bundleID && !eventDrivenPausedBundles.contains($0.bundle)
+            }
             if otherCandidates.isEmpty && lastSourceApp == shortAppName(bundleID) {
                 transitionToNoSource()
             }
@@ -976,30 +1125,46 @@ final class AutoPresetSelector {
         defer { isTickRunning = false }
 
         let candidates = activeSourceCandidates()
-        let sourceBundle = candidates.first?.bundle
-        let sourceNote = "source=\(sourceBundle ?? "nil") candidates=["
-            + candidates.map { "\($0.bundle):\($0.priority)" }.joined(separator: ",") + "]"
 
         // Gate strictly on active CoreAudio output: zero AppleScript/API calls when idle.
         guard !candidates.isEmpty else {
             pruneInactiveCaches(activeBundles: [])
+            cancelSpotifyAPITask()
+            lastActiveSourceBundle = nil
+            lastSpotifyAPIPollAt = .distantPast
             transitionToNoSource()
-            DetectionLog.note("\(sourceNote) answered=none status=\(lastStatus)")
+            DetectionLog.note("source=nil candidates=[] answered=none status=\(lastStatus)")
             return
         }
 
         let activeBundles = Set(candidates.map(\.bundle))
         pruneInactiveCaches(activeBundles: activeBundles)
 
+        let activeBundle = candidates.first(where: { !eventDrivenPausedBundles.contains($0.bundle) })?.bundle
+        let sourceNote = "source=\(activeBundle ?? "nil") candidates=["
+            + candidates.map { "\($0.bundle):\($0.priority)" }.joined(separator: ",") + "]"
+
+        let previousActiveBundle = lastActiveSourceBundle
+        lastActiveSourceBundle = activeBundle
+
+        if activeBundle != "com.spotify.client" {
+            cancelSpotifyAPITask()
+        }
+
         // Spotify + Web API path — prefer this when available; gives us queue lookahead.
-        if sourceBundle == "com.spotify.client" && isSpotifyWebAPIConnected {
-            let now = nowProvider()
-            if lastTrackIdentity == nil
-                || lastSourceApp != "Spotify"
-                || now.timeIntervalSince(lastSpotifyAPIPollAt) >= spotifyAPIBackoffInterval {
-                lastSpotifyAPIPollAt = now
-                await tickSpotifyAPI(candidates: candidates)
+        if activeBundle == "com.spotify.client" && isSpotifyWebAPIConnected {
+            if previousActiveBundle != "com.spotify.client" {
+                lastSpotifyAPIPollAt = .distantPast
             }
+            if spotifyAPITask == nil {
+                let now = nowProvider()
+                if now.timeIntervalSince(lastSpotifyAPIPollAt) >= spotifyAPIBackoffInterval {
+                    lastSpotifyAPIPollAt = now
+                    let apiTask = startSpotifyAPITask()
+                    await apiTask.value
+                }
+            }
+            DetectionLog.note("\(sourceNote) answered=\(lastAnsweredBy ?? "spotify-api") status=\(lastStatus)")
             return
         }
 
@@ -1009,28 +1174,76 @@ final class AutoPresetSelector {
 
     // MARK: - Spotify Web API path (with pre-fetch)
 
-    private func tickSpotifyAPI(candidates: [(bundle: String, priority: Int)]) async {
-        guard let snapshot = await spotifyAPI.currentlyPlaying(),
-              let item = snapshot.item
-        else {
-            guard enabled, !isSuspended else { return }
-            // Premium expired? Token failed? Fall back to active-candidate event/AppleScript path.
-            await tickAppleScript(candidates: candidates)
+    private func fetchSpotifyCurrentlyPlaying() async -> NowPlayingSnapshot? {
+        if let provider = spotifyCurrentlyPlayingProvider {
+            return await provider()
+        }
+        return await spotifyAPI.currentlyPlaying()
+    }
+
+    private func fetchSpotifyQueue() async -> QueueSnapshot? {
+        if let provider = spotifyQueueProvider {
+            return await provider()
+        }
+        return await spotifyAPI.queue()
+    }
+
+    private func tickSpotifyAPI(runID: UUID) async {
+        let snapshot = await fetchSpotifyCurrentlyPlaying()
+        guard !Task.isCancelled, enabled, !isSystemAsleep, spotifyAPITaskID == runID else { return }
+
+        if let snapshot, snapshot.is_playing == false {
+            bumpEventDrivenEpoch(for: "com.spotify.client")
+            cachedEventTracks.removeValue(forKey: "com.spotify.client")
+            eventDrivenPausedBundles.insert("com.spotify.client")
+            eventDrivenInitialQueryDone.insert("com.spotify.client")
+            let freshCandidates = activeSourceCandidates()
+            if !isSuspended {
+                await tickAppleScript(candidates: freshCandidates)
+            } else if freshCandidates.filter({ !eventDrivenPausedBundles.contains($0.bundle) }).isEmpty
+                        && lastSourceApp == "Spotify" {
+                transitionToNoSource()
+            }
             return
         }
-        guard enabled, !isSuspended else { return }
 
+        guard let snapshot, let item = snapshot.item else {
+            let freshCandidates = activeSourceCandidates()
+            if !isSuspended {
+                // Premium expired? Token failed? Fall back to active-candidate event/AppleScript path.
+                await tickAppleScript(candidates: freshCandidates)
+            } else if freshCandidates.contains(where: { $0.bundle == "com.spotify.client" }),
+                      !eventDrivenPausedBundles.contains("com.spotify.client"),
+                      let cached = cachedEventTracks["com.spotify.client"] {
+                // While locked/display-off, resolve from the passive push cache with zero AppleScript.
+                lastAnsweredBy = "com.spotify.client"
+                if let pending = beginResolvingTrack(cached.track) {
+                    await finishResolvingTrack(
+                        cached.track,
+                        identity: pending.identity,
+                        app: pending.app,
+                        prefix: pending.prefix,
+                        allowWhileDisplaySuspended: true
+                    )
+                }
+            }
+            return
+        }
+
+        lastAnsweredBy = "com.spotify.client"
         let trackID = item.id ?? "\(item.primaryArtist)|\(item.name)"
         cancelUnreadableClassification()
 
         // Track change detected.
         if trackID != lastTrackIdentity {
             lastTrackIdentity = trackID
-            lastArtworkURL = item.artworkURL
+            lastArtworkURL = isSuspended ? nil : item.artworkURL
             resolveTask?.cancel()
             resolveTask = nil
             audioClassifyTask?.cancel()
+            audioClassifyTask = nil
             speechMonitorTask?.cancel()
+            speechMonitorTask = nil
             speechOverrideOriginalPreset = nil
             let prefix = "Spotify: \(item.primaryArtist) — \(item.name)"
 
@@ -1047,7 +1260,8 @@ final class AutoPresetSelector {
 
                 let resolved = await catalogPreset(artist: item.primaryArtist, title: item.name, genreHint: nil)
                 // RT-7: Guard post-await so a slow lookup never overwrites a newer track or disabled Auto mode.
-                guard enabled, !isSuspended, lastTrackIdentity == trackID else { return }
+                guard !Task.isCancelled, enabled, !isSystemAsleep, spotifyAPITaskID == runID,
+                      lastTrackIdentity == trackID else { return }
 
                 if let (preset, tag) = resolved {
                     // 2. Catalog resolved (verified) → apply instantly.
@@ -1085,8 +1299,8 @@ final class AutoPresetSelector {
     }
 
     private func prefetchNext() async {
-        guard let queueSnap = await spotifyAPI.queue(),
-              !Task.isCancelled, enabled, !isSuspended,
+        guard let queueSnap = await fetchSpotifyQueue(),
+              !Task.isCancelled, enabled, !isSystemAsleep,
               let next = queueSnap.nextTrack
         else {
             if !Task.isCancelled && enabled {
@@ -1095,7 +1309,7 @@ final class AutoPresetSelector {
             return
         }
         if let (preset, _) = await catalogPreset(artist: next.primaryArtist, title: next.name, genreHint: nil) {
-            guard !Task.isCancelled, enabled, !isSuspended else { return }
+            guard !Task.isCancelled, enabled, !isSystemAsleep else { return }
             nextTrackID = next.id ?? "\(next.primaryArtist)|\(next.name)"
             nextTrackPreset = preset
             nextTrackInfo = "\(next.primaryArtist) — \(next.name) → \(preset.name)"
@@ -1149,8 +1363,22 @@ final class AutoPresetSelector {
                 if !eventDrivenInitialQueryDone.contains(bundle) {
                     // One-shot query on initial attach / source transition when no notification arrived yet.
                     eventDrivenInitialQueryDone.insert(bundle)
-                    if let t = await read(provider) {
-                        cachedEventTracks[bundle] = CachedEventTrack(track: t, receivedAt: now)
+                    let epoch = eventDrivenEpoch[bundle, default: 0]
+                    let fetched = await read(provider)
+                    guard enabled, !isSuspended else { return }
+                    if eventDrivenEpoch[bundle, default: 0] != epoch
+                        || eventDrivenPausedBundles.contains(bundle)
+                        || cachedEventTracks[bundle] != nil {
+                        if !eventDrivenPausedBundles.contains(bundle),
+                           let newer = cachedEventTracks[bundle]?.track {
+                            track = newer
+                            lastAnsweredBy = bundle
+                            break
+                        }
+                        continue
+                    }
+                    if let t = fetched {
+                        cachedEventTracks[bundle] = CachedEventTrack(track: t, receivedAt: nowProvider())
                         track = t
                         lastAnsweredBy = bundle
                         break
@@ -1174,7 +1402,9 @@ final class AutoPresetSelector {
             }
 
             lastBrowserPollAt[bundle] = now
-            if let t = await read(provider) {
+            let browserTrack = await read(provider)
+            guard enabled, !isSuspended else { return }
+            if let t = browserTrack {
                 cachedBrowserTracks[bundle] = t
                 track = t
                 lastAnsweredBy = bundle
@@ -1192,18 +1422,14 @@ final class AutoPresetSelector {
                     track,
                     identity: pending.identity,
                     app: pending.app,
-                    prefix: pending.prefix
+                    prefix: pending.prefix,
+                    allowWhileDisplaySuspended: false
                 )
             }
             return
         }
 
-        guard let sourceBundle = candidates.first?.bundle else {
-            transitionToNoSource()
-            return
-        }
-
-        if eventDrivenPausedBundles.contains(sourceBundle) {
+        guard let sourceBundle = candidates.first(where: { !eventDrivenPausedBundles.contains($0.bundle) })?.bundle else {
             transitionToNoSource()
             return
         }
@@ -1264,7 +1490,7 @@ final class AutoPresetSelector {
         lastDetection = "\(prefix) [looking up…]"
         onStatusChange?()
 
-        if !skipNetworkLookups {
+        if (artworkFetcher != nil || !skipNetworkLookups) && !isSuspended {
             fetchArtwork(artist: track.artist, title: track.title, identity: identity)
         }
         return (identity, app, prefix)
@@ -1274,11 +1500,13 @@ final class AutoPresetSelector {
         _ track: NowPlayingTrack,
         identity: String,
         app: String,
-        prefix: String
+        prefix: String,
+        allowWhileDisplaySuspended: Bool = false
     ) async {
         let resolved = await catalogPreset(artist: track.artist, title: track.title,
                                            genreHint: track.genre)
-        guard enabled, !isSuspended, lastTrackIdentity == identity else { return }
+        let allowed = allowWhileDisplaySuspended ? !isSystemAsleep : !isSuspended
+        guard !Task.isCancelled, enabled, allowed, lastTrackIdentity == identity else { return }
 
         if let (preset, tag) = resolved {
             applyIfChanged(preset)
@@ -1298,6 +1526,7 @@ final class AutoPresetSelector {
 
     private func transitionToNoSource() {
         cancelUnreadableClassification()
+        lastActiveSourceBundle = nil
         let changed = (lastStatus != .noSource
                        || lastSourceApp != nil
                        || lastArtist != nil
@@ -1320,6 +1549,7 @@ final class AutoPresetSelector {
         resolveTask?.cancel()
         resolveTask = nil
         audioClassifyTask?.cancel()
+        audioClassifyTask = nil
         speechMonitorTask?.cancel()
         speechMonitorTask = nil
         speechOverrideOriginalPreset = nil

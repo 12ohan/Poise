@@ -24,6 +24,7 @@ protocol NowPlayingProvider: Sendable {
 /// Apple Music (`com.apple.Music.playerInfo`) via `DistributedNotificationCenter`.
 enum DistributedPlayerEvent: Equatable, Sendable {
     case playing(NowPlayingTrack)
+    case playingUnreadable(bundleID: String)
     case pausedOrStopped(bundleID: String)
 }
 
@@ -64,7 +65,9 @@ enum DistributedPlayerNotification {
             let albumArtist = (userInfo["Album Artist"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let artist = directArtist.isEmpty ? albumArtist : directArtist
-            guard !title.isEmpty, !artist.isEmpty else { return nil }
+            guard !title.isEmpty, !artist.isEmpty else {
+                return .playingUnreadable(bundleID: bundleID)
+            }
 
             let rawGenre = (userInfo["Genre"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)

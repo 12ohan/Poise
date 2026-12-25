@@ -13,13 +13,25 @@ enum DetectionLog {
         return base.appendingPathComponent("detection.log")
     }()
 
+    private static let enabledLock = NSLock()
+    nonisolated(unsafe) private static var _isEnabled = true
+
+    /// Disables writing to `~/Library/Application Support/Poise/detection.log`
+    /// (used by automated tests so synthetic runs never pollute the user's live log).
+    static var isEnabled: Bool {
+        get { enabledLock.withLock { _isEnabled } }
+        set { enabledLock.withLock { _isEnabled = newValue } }
+    }
+
     private static let queue = DispatchQueue(label: "com.12ohan.Poise.detectionlog", qos: .utility)
     nonisolated(unsafe) private static var last = ""
     private static let maxBytes = 200_000
 
     /// Appends `line` with a timestamp, unless it repeats the previous line.
     static func note(_ line: String) {
+        guard isEnabled else { return }
         queue.async {
+            guard isEnabled else { return }
             guard line != last else { return }
             last = line
             let stamp = ISO8601DateFormatter().string(from: Date())

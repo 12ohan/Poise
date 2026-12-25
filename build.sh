@@ -14,6 +14,13 @@ if [[ "$BUILD_FLAVOR" != "development" && "$BUILD_FLAVOR" != "install" ]]; then
     exit 1
 fi
 
+if [[ "$BUILD_FLAVOR" == "install" && "${ALLOW_MISSING_MIXFIXER:-0}" != "1" && ! -d "Resources/MixFixer_ced_mini_44k.mlmodelc" ]]; then
+    echo "ERROR: Refusing to install — Resources/MixFixer_ced_mini_44k.mlmodelc is missing." >&2
+    echo "Installing from a checkout/worktree without the Mix-Fixer CoreML model would strip Level 3 Mix-Fixer from /Applications/$APP_NAME.app." >&2
+    echo "Run './build.sh install' from a checkout containing Resources/MixFixer_ced_mini_44k.mlmodelc, or set ALLOW_MISSING_MIXFIXER=1 to override." >&2
+    exit 1
+fi
+
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
@@ -71,6 +78,7 @@ swiftc \
     -framework CoreML \
     -framework SoundAnalysis \
     -framework Accelerate \
+    -framework OSAKit \
     -framework SwiftUI \
     -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME" \
     "$RT_FACTORY_OBJ" \
@@ -93,6 +101,10 @@ xattr -rc "$APP_BUNDLE" 2>/dev/null || true
 echo "Built: $APP_BUNDLE"
 
 if [[ "$BUILD_FLAVOR" == "install" ]]; then
+    if [[ "${ALLOW_MISSING_MIXFIXER:-0}" != "1" && ! -d "$APP_BUNDLE/Contents/Resources/MixFixer_ced_mini_44k.mlmodelc" ]]; then
+        echo "ERROR: Refusing to install — $APP_BUNDLE/Contents/Resources/MixFixer_ced_mini_44k.mlmodelc is missing (set ALLOW_MISSING_MIXFIXER=1 to override)." >&2
+        exit 1
+    fi
     rm -rf "/Applications/$APP_NAME.app"
     cp -R "$APP_BUNDLE" "/Applications/"
     # Remove the build copy so Spotlight/Launchpad only ever show the installed app
