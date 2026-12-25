@@ -244,12 +244,12 @@ let applyF14_100 = LoudnessCompensation.apply(
 expect("applyNoMF.phon",    applyNoMF.phon,       70.120799077)
 expect("applyNoMF.low",     applyNoMF.lowGainDB,   3.735987655)
 expect("applyNoMF.high",    applyNoMF.highGainDB,  1.028073733)
-expect("applyF14_060.phon", applyF14_060.phon,    66.809608372)
+expect("applyF14_060.phon", applyF14_060.phon,    66.802246960)
 expect("applyF14_060.low",  applyF14_060.lowGainDB, 4.980536733)
 expect("applyF14_060.high", applyF14_060.highGainDB, 1.366479250)
-expect("applyF14_100.phon", applyF14_100.phon,    64.366074883)
-expect("applyF14_100.low",  applyF14_100.lowGainDB, 5.890186886)
-expect("applyF14_100.high", applyF14_100.highGainDB, 1.611933884)
+expect("applyF14_100.phon", applyF14_100.phon,    64.357875682)
+expect("applyF14_100.low",  applyF14_100.lowGainDB, 5.892801081)
+expect("applyF14_100.high", applyF14_100.highGainDB, 1.612636682)
 
 if failures > 0 {
     fputs("VERIFY FAIL: \(failures) DSP characterization assertion(s) failed.\n", stderr)
@@ -366,7 +366,7 @@ raw_bin = open(bin_path, "rb").read()
 utf8_runs = "\n".join(
     m.decode("utf-8", "ignore")
     for m in re.findall(
-        rb'(?:[\x20-\x7e]|[\xc2-\xdf][\x80-\xbf]|[\xe0-\xf4][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}){4,}',
+        rb'(?:[\x20-\x7e]|[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}){4,}',
         raw_bin,
     )
 )

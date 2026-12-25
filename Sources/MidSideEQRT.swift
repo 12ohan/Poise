@@ -134,35 +134,49 @@ final class MidSideEQRT: @unchecked Sendable {
         static let zero = BiquadState(z1: 0.0, z2: 0.0)
     }
 
+    /// RT-thread-exclusive mutable state stored behind its own dedicated heap pointer
+    /// so every stored property of `Storage` remains immutable `let` (passes ThreadSanitizer
+    /// with zero Swift exclusivity access races).
+    struct ReaderState {
+        var readerIdx: Int
+        var activeIsIdentity: Bool
+        var activeSampleRate: Double
+        var activeGeneration: UInt64
+        var fadePos: Int
+        var fadeLength: Int
+        var historyWritePos: Int
+        var historyCount: Int
+    }
+
     /// Raw heap-allocated C-layout storage touched directly by the RT render callback
     /// with zero Swift class references or ARC traffic.
+    /// Every stored property is immutable `let` to satisfy Swift's Law of Exclusivity
+    /// concurrently across single-writer `publish` and RT `rtProcessInterleaved`.
     struct Storage: ~Copyable {
         // Shared triple-buffered banks (indices 0, 1, 2).
         // Each bank owns 16 contiguous BiquadCoeffs: 0..<8 Mid, 8..<16 Side.
         let bankCoeffs: UnsafeMutablePointer<BiquadCoeffs>
         let bankIsIdentity: UnsafeMutablePointer<UInt8>
         let bankSampleRate: UnsafeMutablePointer<Double>
+        let bankGeneration: UnsafeMutablePointer<UInt64>
 
         // Lock-free triple-buffer mailbox: bits 0..1 = ready bank index (0..2), bit 2 = dirty flag.
         // Invariant: {writerIdx, mailbox & 0x3, readerIdx} is ALWAYS a permutation of {0, 1, 2}.
         let mailbox: Atomic<UInt32>
 
-        // Exclusively owned by single writer thread (`publish`).
-        var writerIdx: Int
+        // Generation-tagged atomic settled state: `(generation << 1) | (isSettledIdentity ? 1 : 0)`.
+        // Written with `.releasing` by RT thread and read with `.acquiring` off-RT for TSan-clean
+        // bypass deferral (`H1`) and diagnostics.
+        let settledState: Atomic<UInt64>
 
         // Exclusively owned by RT audio render thread (`rtProcessInterleaved`).
-        var readerIdx: Int
+        // Always bind `let rs = storage.pointee.readerState` to a local before mutating `rs.pointee`.
+        let readerState: UnsafeMutablePointer<ReaderState>
         let activeCoeffs: UnsafeMutablePointer<BiquadCoeffs>
-        var activeIsIdentity: Bool
-        var activeSampleRate: Double
         let activeStates: UnsafeMutablePointer<BiquadState>
         let nextStates: UnsafeMutablePointer<BiquadState>
-        var fadePos: Int
-        var fadeLength: Int
         let historyM: UnsafeMutablePointer<Double>
         let historyS: UnsafeMutablePointer<Double>
-        var historyWritePos: Int
-        var historyCount: Int
 
         init(sampleRate: Double) {
             let sr = sampleRate > 0 ? sampleRate : 48000.0
@@ -176,6 +190,21 @@ final class MidSideEQRT: @unchecked Sendable {
 
             let bSR = UnsafeMutablePointer<Double>.allocate(capacity: MidSideEQRT.bankCount)
             bSR.initialize(repeating: sr, count: MidSideEQRT.bankCount)
+
+            let bGen = UnsafeMutablePointer<UInt64>.allocate(capacity: MidSideEQRT.bankCount)
+            bGen.initialize(repeating: 0, count: MidSideEQRT.bankCount)
+
+            let rsPtr = UnsafeMutablePointer<ReaderState>.allocate(capacity: 1)
+            rsPtr.initialize(to: ReaderState(
+                readerIdx: 0,
+                activeIsIdentity: true,
+                activeSampleRate: sr,
+                activeGeneration: 0,
+                fadePos: 0,
+                fadeLength: 0,
+                historyWritePos: 0,
+                historyCount: 0
+            ))
 
             let aCoeffs = UnsafeMutablePointer<BiquadCoeffs>.allocate(capacity: MidSideEQRT.totalBandCount)
             aCoeffs.initialize(repeating: .identity, count: MidSideEQRT.totalBandCount)
@@ -195,25 +224,25 @@ final class MidSideEQRT: @unchecked Sendable {
             self.bankCoeffs = bCoeffs
             self.bankIsIdentity = bIdent
             self.bankSampleRate = bSR
+            self.bankGeneration = bGen
             // Initial permutation: readerIdx = 0, writerIdx = 1, mailbox = 2 (dirty = 0).
             self.mailbox = Atomic<UInt32>(2)
-            self.writerIdx = 1
-            self.readerIdx = 0
+            // Initial settled state: generation 0, identity = true.
+            self.settledState = Atomic<UInt64>(MidSideEQRT.packSettledState(generation: 0, isIdentity: true))
+            self.readerState = rsPtr
             self.activeCoeffs = aCoeffs
-            self.activeIsIdentity = true
-            self.activeSampleRate = sr
             self.activeStates = aStates
             self.nextStates = nStates
-            self.fadePos = 0
-            self.fadeLength = 0
             self.historyM = hM
             self.historyS = hS
-            self.historyWritePos = 0
-            self.historyCount = 0
         }
     }
 
     let rawStorage: UnsafeMutablePointer<Storage>
+
+    // Exclusively owned by single writer thread (`publish`).
+    private var writerIdx: Int = 1
+    private var publishGeneration: UInt64 = 0
 
     init(sampleRate: Double) {
         let ptr = UnsafeMutablePointer<Storage>.allocate(capacity: 1)
@@ -225,6 +254,8 @@ final class MidSideEQRT: @unchecked Sendable {
         let bCoeffs = rawStorage.pointee.bankCoeffs
         let bIdent = rawStorage.pointee.bankIsIdentity
         let bSR = rawStorage.pointee.bankSampleRate
+        let bGen = rawStorage.pointee.bankGeneration
+        let rsPtr = rawStorage.pointee.readerState
         let aCoeffs = rawStorage.pointee.activeCoeffs
         let aStates = rawStorage.pointee.activeStates
         let nStates = rawStorage.pointee.nextStates
@@ -240,6 +271,10 @@ final class MidSideEQRT: @unchecked Sendable {
         bIdent.deallocate()
         bSR.deinitialize(count: Self.bankCount)
         bSR.deallocate()
+        bGen.deinitialize(count: Self.bankCount)
+        bGen.deallocate()
+        rsPtr.deinitialize(count: 1)
+        rsPtr.deallocate()
         aCoeffs.deinitialize(count: Self.totalBandCount)
         aCoeffs.deallocate()
         aStates.deinitialize(count: Self.totalBandCount)
@@ -252,13 +287,19 @@ final class MidSideEQRT: @unchecked Sendable {
         hS.deallocate()
     }
 
+    @inline(__always)
+    static func packSettledState(generation: UInt64, isIdentity: Bool) -> UInt64 {
+        (generation << 1) | (isIdentity ? 1 : 0)
+    }
+
     /// Wait-free single-writer publish of 8 Mid + 8 Side dB gains at `sampleRate`.
     /// Writes strictly into the writer-owned staging bank (`writerIdx`) and publishes via
-    /// atomic swap with the triple-buffer mailbox. Safe to call at 60–200+ Hz concurrently
-    /// with `rtProcessInterleaved`.
-    func publish(midGains: [Float], sideGains: [Float], sampleRate: Double) {
+    /// atomic swap with the triple-buffer mailbox. Returns the monotonic publish generation.
+    /// Safe to call at 60–200+ Hz concurrently with `rtProcessInterleaved`.
+    @discardableResult
+    func publish(midGains: [Float], sideGains: [Float], sampleRate: Double) -> UInt64 {
         let sr = sampleRate > 0 ? sampleRate : 48000.0
-        let wIdx = rawStorage.pointee.writerIdx
+        let wIdx = writerIdx
         let dst = rawStorage.pointee.bankCoeffs.advanced(by: wIdx * Self.totalBandCount)
 
         var anyActive = false
@@ -287,12 +328,16 @@ final class MidSideEQRT: @unchecked Sendable {
             if cs.isActive { anyActive = true }
         }
 
+        publishGeneration &+= 1
+        let gen = publishGeneration
         rawStorage.pointee.bankIsIdentity[wIdx] = anyActive ? 0 : 1
         rawStorage.pointee.bankSampleRate[wIdx] = sr
+        rawStorage.pointee.bankGeneration[wIdx] = gen
 
         // Publish staging bank with dirty bit (0x4) and reclaim previous mailbox bank.
         let prev = rawStorage.pointee.mailbox.exchange(UInt32(wIdx) | 0x4, ordering: .acquiringAndReleasing)
-        rawStorage.pointee.writerIdx = Int(prev & 0x3)
+        writerIdx = Int(prev & 0x3)
+        return gen
     }
 
     /// Convenience helper for offline/test direct processing on interleaved Float32 audio.
@@ -300,10 +345,27 @@ final class MidSideEQRT: @unchecked Sendable {
         Self.rtProcessInterleaved(storage: rawStorage, interleaved: interleaved, frames: frames, channels: channels)
     }
 
+    /// Atomic snapshot of `(generation << 1) | (isSettledIdentity ? 1 : 0)` safe to poll from any thread.
+    var settledStateRaw: UInt64 {
+        rawStorage.pointee.settledState.load(ordering: .acquiring)
+    }
+
+    /// Latest generation settled on the RT thread (thread-safe atomic load).
+    var settledGeneration: UInt64 {
+        settledStateRaw >> 1
+    }
+
     /// Returns whether the RT side has settled at identity (bit-exact passthrough).
-    /// Intended for diagnostics/unit tests after processing completes.
+    /// Thread-safe via `.acquiring` atomic load of `settledState`.
     var isSettledIdentity: Bool {
-        rawStorage.pointee.fadeLength == 0 && rawStorage.pointee.activeIsIdentity
+        (settledStateRaw & 1) != 0
+    }
+
+    /// Returns true once the RT thread has finished crossfading and settled at identity
+    /// for at least `targetGeneration` (thread-safe atomic load).
+    func hasSettledIdentity(atLeast targetGeneration: UInt64) -> Bool {
+        let raw = settledStateRaw
+        return (raw & 1) != 0 && (raw >> 1) >= targetGeneration
     }
 
     // MARK: - Real-Time Audio Path (Zero ARC, Zero Locks, Zero Heap Allocs)
@@ -344,13 +406,23 @@ final class MidSideEQRT: @unchecked Sendable {
     }
 
     @inline(__always)
+    private static func sanitizeStates(_ states: UnsafeMutablePointer<BiquadState>) {
+        for i in 0..<totalBandCount {
+            if !states[i].z1.isFinite || !states[i].z2.isFinite {
+                states[i] = .zero
+            }
+        }
+    }
+
+    @inline(__always)
     private static func pushHistory(_ storage: UnsafeMutablePointer<Storage>, m: Double, s: Double) {
-        let pos = storage.pointee.historyWritePos
+        let rs = storage.pointee.readerState
+        let pos = rs.pointee.historyWritePos
         storage.pointee.historyM[pos] = m
         storage.pointee.historyS[pos] = s
-        storage.pointee.historyWritePos = (pos + 1) & historyMask
-        if storage.pointee.historyCount < historyCapacity {
-            storage.pointee.historyCount += 1
+        rs.pointee.historyWritePos = (pos + 1) & historyMask
+        if rs.pointee.historyCount < historyCapacity {
+            rs.pointee.historyCount += 1
         }
     }
 
@@ -358,51 +430,66 @@ final class MidSideEQRT: @unchecked Sendable {
     /// bank atomically, resets and primes incoming DF2T states from the recent `(M, S)` history
     /// ring, and arms a 30 ms raised-cosine crossfade.
     private static func pollMailboxIfIdle(_ storage: UnsafeMutablePointer<Storage>) {
-        guard storage.pointee.fadeLength == 0 else { return }
+        let rs = storage.pointee.readerState
+        guard rs.pointee.fadeLength == 0 else { return }
         let peek = storage.pointee.mailbox.load(ordering: .relaxed)
         guard (peek & 0x4) != 0 else { return }
 
         // Atomically hand back our previous reader bank and claim the newly published bank.
         let prev = storage.pointee.mailbox.exchange(
-            UInt32(storage.pointee.readerIdx),
+            UInt32(rs.pointee.readerIdx),
             ordering: .acquiringAndReleasing
         )
         let newIdx = Int(prev & 0x3)
-        storage.pointee.readerIdx = newIdx
+        rs.pointee.readerIdx = newIdx
 
         let nextBase = storage.pointee.bankCoeffs.advanced(by: newIdx * totalBandCount)
         let nextIdentity = (storage.pointee.bankIsIdentity[newIdx] != 0)
         let nextSR = storage.pointee.bankSampleRate[newIdx]
+        let nextGen = storage.pointee.bankGeneration[newIdx]
 
         // Sample-rate change: reset all filter states cleanly and commit immediately.
-        if nextSR > 0 && abs(nextSR - storage.pointee.activeSampleRate) > 0.5 {
+        if nextSR > 0 && abs(nextSR - rs.pointee.activeSampleRate) > 0.5 {
             storage.pointee.activeCoeffs.update(from: nextBase, count: totalBandCount)
-            storage.pointee.activeIsIdentity = nextIdentity
-            storage.pointee.activeSampleRate = nextSR
+            rs.pointee.activeIsIdentity = nextIdentity
+            rs.pointee.activeSampleRate = nextSR
+            rs.pointee.activeGeneration = nextGen
             zeroStates(storage.pointee.activeStates)
             zeroStates(storage.pointee.nextStates)
-            storage.pointee.historyCount = 0
-            storage.pointee.historyWritePos = 0
-            storage.pointee.fadePos = 0
-            storage.pointee.fadeLength = 0
+            rs.pointee.historyCount = 0
+            rs.pointee.historyWritePos = 0
+            rs.pointee.fadePos = 0
+            rs.pointee.fadeLength = 0
+            storage.pointee.settledState.store(
+                packSettledState(generation: nextGen, isIdentity: nextIdentity),
+                ordering: .releasing
+            )
             return
         }
 
         // Identity -> Identity: stay on exact bit-transparent fast path.
-        if storage.pointee.activeIsIdentity && nextIdentity {
-            storage.pointee.fadePos = 0
-            storage.pointee.fadeLength = 0
+        if rs.pointee.activeIsIdentity && nextIdentity {
+            rs.pointee.activeGeneration = nextGen
+            rs.pointee.fadePos = 0
+            rs.pointee.fadeLength = 0
+            storage.pointee.settledState.store(
+                packSettledState(generation: nextGen, isIdentity: true),
+                ordering: .releasing
+            )
             return
         }
+
+        // Defensively guard existing active states before crossfade starts.
+        sanitizeStates(storage.pointee.activeStates)
 
         // Reset incoming DF2T delay states and prime them over historical (M, S) samples
         // strictly preceding the current sample so incoming Bank B starts phase-aligned and warm.
         let nextStates = storage.pointee.nextStates
         zeroStates(nextStates)
         if !nextIdentity {
-            let count = storage.pointee.historyCount
+            let count = rs.pointee.historyCount
             if count > 0 {
-                let start = (storage.pointee.historyWritePos - count) & historyMask
+                let start = (rs.pointee.historyWritePos - count) & historyMask
                 let histM = storage.pointee.historyM
                 let histS = storage.pointee.historyS
                 let nextMidCoeffs = nextBase
@@ -415,29 +502,43 @@ final class MidSideEQRT: @unchecked Sendable {
                     _ = runCascade8(histM[hi], coeffs: nextMidCoeffs, states: nextMidStates)
                     _ = runCascade8(histS[hi], coeffs: nextSideCoeffs, states: nextSideStates)
                 }
+                sanitizeStates(nextStates)
             }
         }
 
-        storage.pointee.fadeLength = max(1, Int((crossfadeSeconds * storage.pointee.activeSampleRate).rounded()))
-        storage.pointee.fadePos = 0
+        rs.pointee.fadeLength = max(1, Int((crossfadeSeconds * rs.pointee.activeSampleRate).rounded()))
+        rs.pointee.fadePos = 0
+        // Mark in-flight crossfade as not settled at identity while transition is active.
+        storage.pointee.settledState.store(
+            packSettledState(generation: rs.pointee.activeGeneration, isIdentity: false),
+            ordering: .releasing
+        )
     }
 
     /// Commits the completed crossfade target (`readerIdx`) to `active` and immediately checks
     /// the mailbox for any coalesced updates published during the 30 ms fade.
     private static func finishCrossfade(_ storage: UnsafeMutablePointer<Storage>) {
-        let rIdx = storage.pointee.readerIdx
+        let rs = storage.pointee.readerState
+        let rIdx = rs.pointee.readerIdx
         let nextBase = storage.pointee.bankCoeffs.advanced(by: rIdx * totalBandCount)
         let nextIdentity = (storage.pointee.bankIsIdentity[rIdx] != 0)
+        let nextGen = storage.pointee.bankGeneration[rIdx]
 
         storage.pointee.activeCoeffs.update(from: nextBase, count: totalBandCount)
-        storage.pointee.activeIsIdentity = nextIdentity
+        rs.pointee.activeIsIdentity = nextIdentity
+        rs.pointee.activeGeneration = nextGen
         if nextIdentity {
             zeroStates(storage.pointee.activeStates)
         } else {
             storage.pointee.activeStates.update(from: storage.pointee.nextStates, count: totalBandCount)
+            sanitizeStates(storage.pointee.activeStates)
         }
-        storage.pointee.fadePos = 0
-        storage.pointee.fadeLength = 0
+        rs.pointee.fadePos = 0
+        rs.pointee.fadeLength = 0
+        storage.pointee.settledState.store(
+            packSettledState(generation: nextGen, isIdentity: nextIdentity),
+            ordering: .releasing
+        )
 
         // Immediately pick up any coalesced write that landed while crossfade was in flight.
         pollMailboxIfIdle(storage)
@@ -454,19 +555,34 @@ final class MidSideEQRT: @unchecked Sendable {
         guard frames > 0, channels >= 1 else { return }
 
         pollMailboxIfIdle(storage)
+        let rs = storage.pointee.readerState
 
         if channels >= 2 {
             var f = 0
             while f < frames {
-                let fadeLen = storage.pointee.fadeLength
+                let fadeLen = rs.pointee.fadeLength
                 if fadeLen == 0 {
-                    if storage.pointee.activeIsIdentity {
-                        // Fast path: EXACT bit-transparent passthrough (0.0 diff).
-                        // Keep (M, S) history ring warm without touching output samples.
+                    if rs.pointee.activeIsIdentity {
+                        // Fast path: EXACT bit-transparent passthrough (0.0 diff) for finite audio;
+                        // sanitizes any non-finite input sample so history & output never latch NaN/Inf.
                         while f < frames {
                             let base = f * channels
-                            let l = Double(interleaved[base])
-                            let r = Double(interleaved[base + 1])
+                            let rawL = interleaved[base]
+                            let rawR = interleaved[base + 1]
+                            let l: Double
+                            if rawL.isFinite {
+                                l = Double(rawL)
+                            } else {
+                                l = 0.0
+                                interleaved[base] = 0.0
+                            }
+                            let r: Double
+                            if rawR.isFinite {
+                                r = Double(rawR)
+                            } else {
+                                r = 0.0
+                                interleaved[base + 1] = 0.0
+                            }
                             pushHistory(storage, m: 0.5 * (l + r), s: 0.5 * (l - r))
                             f += 1
                         }
@@ -481,8 +597,10 @@ final class MidSideEQRT: @unchecked Sendable {
 
                     while f < frames {
                         let base = f * channels
-                        let l = Double(interleaved[base])
-                        let r = Double(interleaved[base + 1])
+                        let rawL = interleaved[base]
+                        let rawR = interleaved[base + 1]
+                        let l = rawL.isFinite ? Double(rawL) : 0.0
+                        let r = rawR.isFinite ? Double(rawR) : 0.0
                         let mIn = 0.5 * (l + r)
                         let sIn = 0.5 * (l - r)
 
@@ -498,8 +616,8 @@ final class MidSideEQRT: @unchecked Sendable {
                 }
 
                 // Active 30 ms raised-cosine crossfade: active bank A -> reader bank B.
-                let rIdx = storage.pointee.readerIdx
-                let activeIsIdent = storage.pointee.activeIsIdentity
+                let rIdx = rs.pointee.readerIdx
+                let activeIsIdent = rs.pointee.activeIsIdentity
                 let nextIsIdent = (storage.pointee.bankIsIdentity[rIdx] != 0)
                 let activeMidCoeffs = storage.pointee.activeCoeffs
                 let activeSideCoeffs = activeMidCoeffs.advanced(by: perChannelBandCount)
@@ -511,13 +629,15 @@ final class MidSideEQRT: @unchecked Sendable {
                 let nextSideStates = nextMidStates.advanced(by: perChannelBandCount)
 
                 let invFadeLen = 1.0 / Double(fadeLen)
-                var pos = storage.pointee.fadePos
+                var pos = rs.pointee.fadePos
                 let endF = min(frames, f + (fadeLen - pos))
 
                 while f < endF {
                     let base = f * channels
-                    let l = Double(interleaved[base])
-                    let r = Double(interleaved[base + 1])
+                    let rawL = interleaved[base]
+                    let rawR = interleaved[base + 1]
+                    let l = rawL.isFinite ? Double(rawL) : 0.0
+                    let r = rawR.isFinite ? Double(rawR) : 0.0
                     let mIn = 0.5 * (l + r)
                     let sIn = 0.5 * (l - r)
 
@@ -538,7 +658,7 @@ final class MidSideEQRT: @unchecked Sendable {
                     f += 1
                 }
 
-                storage.pointee.fadePos = pos
+                rs.pointee.fadePos = pos
                 if pos >= fadeLen {
                     finishCrossfade(storage)
                 }
@@ -547,11 +667,19 @@ final class MidSideEQRT: @unchecked Sendable {
             // Mono fallback: apply Mid cascade (0..<8) cleanly with bit-exact identity bypass.
             var f = 0
             while f < frames {
-                let fadeLen = storage.pointee.fadeLength
+                let fadeLen = rs.pointee.fadeLength
                 if fadeLen == 0 {
-                    if storage.pointee.activeIsIdentity {
+                    if rs.pointee.activeIsIdentity {
                         while f < frames {
-                            pushHistory(storage, m: Double(interleaved[f]), s: 0.0)
+                            let rawM = interleaved[f]
+                            let m: Double
+                            if rawM.isFinite {
+                                m = Double(rawM)
+                            } else {
+                                m = 0.0
+                                interleaved[f] = 0.0
+                            }
+                            pushHistory(storage, m: m, s: 0.0)
                             f += 1
                         }
                         return
@@ -559,7 +687,8 @@ final class MidSideEQRT: @unchecked Sendable {
                     let activeMidCoeffs = storage.pointee.activeCoeffs
                     let activeMidStates = storage.pointee.activeStates
                     while f < frames {
-                        let mIn = Double(interleaved[f])
+                        let rawM = interleaved[f]
+                        let mIn = rawM.isFinite ? Double(rawM) : 0.0
                         let mOut = runCascade8(mIn, coeffs: activeMidCoeffs, states: activeMidStates)
                         interleaved[f] = Float(mOut)
                         pushHistory(storage, m: mIn, s: 0.0)
@@ -568,8 +697,8 @@ final class MidSideEQRT: @unchecked Sendable {
                     return
                 }
 
-                let rIdx = storage.pointee.readerIdx
-                let activeIsIdent = storage.pointee.activeIsIdentity
+                let rIdx = rs.pointee.readerIdx
+                let activeIsIdent = rs.pointee.activeIsIdentity
                 let nextIsIdent = (storage.pointee.bankIsIdentity[rIdx] != 0)
                 let activeMidCoeffs = storage.pointee.activeCoeffs
                 let activeMidStates = storage.pointee.activeStates
@@ -577,10 +706,11 @@ final class MidSideEQRT: @unchecked Sendable {
                 let nextMidStates = storage.pointee.nextStates
 
                 let invFadeLen = 1.0 / Double(fadeLen)
-                var pos = storage.pointee.fadePos
+                var pos = rs.pointee.fadePos
                 let endF = min(frames, f + (fadeLen - pos))
                 while f < endF {
-                    let mIn = Double(interleaved[f])
+                    let rawM = interleaved[f]
+                    let mIn = rawM.isFinite ? Double(rawM) : 0.0
                     let mA = activeIsIdent ? mIn : runCascade8(mIn, coeffs: activeMidCoeffs, states: activeMidStates)
                     let mB = nextIsIdent ? mIn : runCascade8(mIn, coeffs: nextMidCoeffs, states: nextMidStates)
                     let w = 0.5 * (1.0 - cos(Double.pi * Double(pos) * invFadeLen))
@@ -589,7 +719,7 @@ final class MidSideEQRT: @unchecked Sendable {
                     pos += 1
                     f += 1
                 }
-                storage.pointee.fadePos = pos
+                rs.pointee.fadePos = pos
                 if pos >= fadeLen {
                     finishCrossfade(storage)
                 }

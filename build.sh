@@ -25,9 +25,23 @@ cp Info.plist "$APP_BUNDLE/Contents/Info.plist"
 RES="$APP_BUNDLE/Contents/Resources"
 [ -f Resources/AppIcon.icns ]                  && cp Resources/AppIcon.icns "$RES/"
 [ -d Resources/DiscogsEffNet.mlmodelc ]        && cp -R Resources/DiscogsEffNet.mlmodelc "$RES/"
+MF_MODELS=()
+shopt -s nullglob
 for mf_model in Resources/MixFixer_locked_ms_*.mlmodelc; do
-    [ -d "$mf_model" ] && cp -R "$mf_model" "$RES/"
+    if [[ -d "$mf_model" ]] && { [[ -f "$mf_model/coremldata.bin" ]] || [[ -f "$mf_model/model.mil" ]]; }; then
+        MF_MODELS+=("$mf_model")
+    elif [[ -e "$mf_model" ]]; then
+        echo "BUILD FAIL: invalid Mix-Fixer model bundle (missing coremldata.bin/model.mil): $mf_model" >&2
+        exit 1
+    fi
 done
+shopt -u nullglob
+if [[ "${#MF_MODELS[@]}" -gt 1 ]]; then
+    echo "BUILD FAIL: multiple MixFixer_locked_ms_*.mlmodelc bundles found in Resources/ (${MF_MODELS[*]}). Keep only one active model." >&2
+    exit 1
+elif [[ "${#MF_MODELS[@]}" -eq 1 ]]; then
+    cp -RL "${MF_MODELS[0]}" "$RES/$(basename "${MF_MODELS[0]}")"
+fi
 [ -f Resources/mel_filterbank_96x257.f32 ]     && cp Resources/mel_filterbank_96x257.f32 "$RES/"
 [ -f Resources/discogs_styles.txt ]            && cp Resources/discogs_styles.txt "$RES/"
 [ -f Resources/selftest_input.f32 ]            && cp Resources/selftest_input.f32 "$RES/"

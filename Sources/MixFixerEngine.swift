@@ -7,7 +7,7 @@ import Foundation
 /// locked mastering state machine (`FLUSHING -> CONVERGING -> LOCKED`, `0.0 Hz` steady state):
 ///
 ///   - Primary track-boundary detection works even on unreadable browser tabs:
-///       (a) Sample-accurate 100 ms sub-window inter-track silence gap (`RMS < -45 dBFS` >= 1.5 s
+///       (a) Sample-accurate 50 ms sub-window inter-track silence gap (`RMS < -45 dBFS` >= 1.5 s
 ///           followed by `RMS >= -38 dBFS`, reliably catching both aligned and unaligned 2.0 s gaps)
 ///       (b) Sustained spectral novelty (62-band zero-mean cosine distance > 0.18 across 2
 ///           consecutive non-overlapping 3 s windows = 6 s sustained shift)
@@ -81,7 +81,7 @@ final class MixFixerEngine {
     nonisolated static let gapResumeRMS: Float = 0.0125893      // -38.0 dBFS (S3-05: preserved)
     nonisolated static let activeIntroRMS: Float = 0.0158489    // -36.0 dBFS (S3-05: preserved)
     nonisolated static let silenceGapMinSeconds: Double = 1.5
-    nonisolated static let silenceSubWindowSeconds: Double = 0.10 // sharper 100 ms framing (pending EQ contract sync from 0.25)
+    nonisolated static let silenceSubWindowSeconds: Double = 0.05 // 50 ms sub-window framing (synced with mixfixer_v2_contract.json)
     nonisolated static let noveltyThreshold: Float = 0.18
     nonisolated static let noveltyStreakRequired: Int = 2
     nonisolated static let convergeHopSeconds: Double = 1.85    // 2.0 s hop with 150 ms jitter margin (S3-05)
@@ -94,8 +94,8 @@ final class MixFixerEngine {
     nonisolated static let earlyLockStableWindows: Int = 2
     nonisolated static let huberWSumThreshold: Double = 2.0
     nonisolated static let huberClipDB: Float = 2.5
-    nonisolated static let alphaCut: Float = 0.75               // fast 6-window convergence (pending EQ contract sync from 0.55)
-    nonisolated static let alphaBoost: Float = 0.60             // fast 6-window convergence (pending EQ contract sync from 0.35)
+    nonisolated static let alphaCut: Float = 0.75               // fast 6-window convergence (synced with mixfixer_v2_contract.json)
+    nonisolated static let alphaBoost: Float = 0.60             // fast 6-window convergence (synced with mixfixer_v2_contract.json)
     nonisolated static let silenceDecayFactor: Float = 0.45
     nonisolated static let silenceNearZeroEpsDB: Float = 0.05
     nonisolated static let confidenceRampPriorW: Double = 0.5   // S3-05: preserved
@@ -109,19 +109,32 @@ final class MixFixerEngine {
         return min(maxBoost, max(f14MinCutDB, safe))
     }
 
+    /// Validates that `url` points to a real (or symlinked) compiled CoreML `.mlmodelc` directory
+    /// containing `coremldata.bin` or `model.mil` (prevents empty-dir shadowing and supports symlinks).
+    private nonisolated static func isValidCompiledModelBundle(at url: URL) -> Bool {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+        let coremlData = url.appendingPathComponent("coremldata.bin").path
+        let modelMil = url.appendingPathComponent("model.mil").path
+        return fm.fileExists(atPath: coremlData) || fm.fileExists(atPath: modelMil)
+    }
+
     /// Resolves the active `LockedMSNet` `.mlmodelc` bundle in `resourceURL`.
-    /// Prefers `modelResourceName`, then falls back to any single drop-in `MixFixer_locked_ms_*.mlmodelc`
-    /// so replacing the `.mlmodelc` in `Resources/` works as a pure 1-file swap.
+    /// Prefers `modelResourceName`, then falls back to any single valid drop-in
+    /// `MixFixer_locked_ms_*.mlmodelc` (including symlinks) so replacing the `.mlmodelc` in
+    /// `Resources/` works as a pure 1-file swap.
     nonisolated static func resolveModelURL(in resourceURL: URL) -> URL? {
         let fm = FileManager.default
         let preferred = resourceURL.appendingPathComponent("\(modelResourceName).mlmodelc")
-        var isDir: ObjCBool = false
-        if fm.fileExists(atPath: preferred.path, isDirectory: &isDir), isDir.boolValue {
+        if isValidCompiledModelBundle(at: preferred) {
             return preferred
         }
         guard let items = try? fm.contentsOfDirectory(
             at: resourceURL,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         ) else {
             return nil
@@ -129,8 +142,10 @@ final class MixFixerEngine {
         let candidates = items
             .filter { url in
                 let name = url.lastPathComponent
-                let dirFlag = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                return dirFlag && name.hasPrefix("MixFixer_locked_ms_") && name.hasSuffix(".mlmodelc")
+                guard name.hasPrefix("MixFixer_locked_ms_"), name.hasSuffix(".mlmodelc") else {
+                    return false
+                }
+                return isValidCompiledModelBundle(at: url)
             }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
         return candidates.first
@@ -152,7 +167,7 @@ final class MixFixerEngine {
 
     /// Deterministic sub-window silence tracker replacing the wall-clock `1 Hz` / `1.0 s` RMS
     /// timer (which missed real `2.0 s` inter-track gaps). Scans every newly written sample in
-    /// `~100 ms` chunks so any contiguous `>= 1.5 s` silence (`< -45 dBFS`) reliably sets
+    /// `~50 ms` chunks so any contiguous `>= 1.5 s` silence (`< -45 dBFS`) reliably sets
     /// `sawSilenceGap = true` and fires a track reset upon resumption (`>= -38 dBFS`).
     struct SilenceGapTracker: Sendable {
         var contiguousQuietSeconds: Double = 0.0
@@ -197,7 +212,7 @@ final class MixFixerEngine {
     }
 
     /// Slices newly written stereo ring frames `[prevFrame ..< totalWritten]` into chronological
-    /// `~100 ms` chunks covering every frame without gaps or double-counting.
+    /// `~50 ms` chunks covering every frame without gaps or double-counting.
     nonisolated static func extractSilenceChunks(
         ring: StereoAnalysisRingBuffer,
         sampleRate sr: Double,
@@ -240,7 +255,9 @@ final class MixFixerEngine {
     }
 
     private weak var audio: AudioEngine?
-    let telemetry = ANETelemetryLogger()
+    let telemetry: ANETelemetryLogger?
+    private let startTimerEnabled: Bool
+    private let autoLoadModelEnabled: Bool
 
     /// Whether Mix-Fixer neural mastering EQ is active.
     var enabled: Bool = false {
@@ -248,7 +265,9 @@ final class MixFixerEngine {
             if enabled != oldValue {
                 epoch &+= 1
                 if enabled {
-                    ensureModelsLoaded()
+                    if autoLoadModelEnabled {
+                        ensureModelsLoaded()
+                    }
                     syncPresetEligibility(notify: false)
                     resetTrackStateForFlush(audioDriven: false, notify: false)
                     updateAudioMixFixerActive()
@@ -263,16 +282,18 @@ final class MixFixerEngine {
     }
 
     /// 0.0 ... 1.0 user strength scaling (default 1.0 for calibrated Locked M/S v2).
+    /// Fork 4 Option A (`M7`): `strength <= 0.0001` enters full idle (`0` CoreML, `0` telemetry,
+    /// `trackLUFSOffsetDB = 0.0`) and resets cleanly for a fresh lock cycle when raised again.
     var strength: Float = MixFixerEngine.defaultStrength {
         didSet {
             strength = min(1.0, max(0.0, strength))
             guard abs(strength - oldValue) > 1e-6 else { return }
             if enabled {
                 if strength <= 0.0001 {
-                    epoch &+= 1
-                    currentGainsDB = Self.zeroGains16
-                    pushGainsToAudio(Self.zeroGains16)
-                    updateAudioMixFixerActive()
+                    resetTrackStateForFlush(audioDriven: false, notify: false)
+                } else if oldValue <= 0.0001 {
+                    // Exiting full idle at 0%: start a fresh lock cycle on current audio.
+                    resetTrackStateForFlush(audioDriven: false, notify: false)
                 } else if strength > oldValue {
                     // Increase headroom reserve before widening live bands so peaks never outrun headroom.
                     updateAudioMixFixerActive()
@@ -283,6 +304,8 @@ final class MixFixerEngine {
                     updateAudioMixFixerActive()
                 }
                 onUpdate?()
+            } else if strength <= 0.0001 {
+                audio?.trackLUFSOffsetDB = 0.0
             }
         }
     }
@@ -323,6 +346,9 @@ final class MixFixerEngine {
 
     // Per-track state machine fields (owned on @MainActor)
     private weak var lastObservedRing: StereoAnalysisRingBuffer?
+    private var hasObservedAnyRing: Bool = false
+    private var pendingReconfigStopTimestamp: CFAbsoluteTime? = nil
+    private var pendingReconfigDeviceUID: String? = nil
     private var resetFrameEpoch: UInt64 = 0
     private var lastAnalyzedFrame: UInt64 = 0
     private var lastNoveltyFrame: UInt64 = 0
@@ -348,14 +374,48 @@ final class MixFixerEngine {
     private nonisolated(unsafe) var extractor: MixFixerFeatureExtractor?
     private nonisolated(unsafe) var coreMLModel: MLModel?
 
-    init(audio: AudioEngine) {
+    init(
+        audio: AudioEngine,
+        telemetry: ANETelemetryLogger? = ANETelemetryLogger(),
+        startTimer: Bool = true,
+        autoLoadModel: Bool = true
+    ) {
         self.audio = audio
+        self.telemetry = telemetry
+        self.startTimerEnabled = startTimer
+        self.autoLoadModelEnabled = autoLoadModel
+        audio.onAudioStop = { [weak self] reason in
+            self?.handleAudioEngineStopped(reason: reason)
+        }
     }
 
     func stopForTermination() {
         epoch &+= 1
         stopLoop()
+        audio?.onAudioStop = nil
         audio?.setMixFixerHeadroom(active: false, scale: 0.0)
+    }
+
+    /// Fork 2 Option A (`H4`): immediately reset track state on user off, device change/unplug,
+    /// sleep, or termination; preserve locked `thetaRaw` across `< 1.5 s` same-device hardware
+    /// reconfigurations (falling back to reset if rebuild exceeds `1.5 s` or changes device UID).
+    private func handleAudioEngineStopped(reason: AudioEngine.StopReason) {
+        switch reason {
+        case .hardwareReconfiguration:
+            pendingReconfigStopTimestamp = audio?.lastStopTimestamp ?? CFAbsoluteTimeGetCurrent()
+            pendingReconfigDeviceUID = audio?.lastStopDeviceUID ?? audio?.activeDeviceUID
+        case .userDisabled, .deviceChanged, .systemSleep, .termination:
+            pendingReconfigStopTimestamp = nil
+            pendingReconfigDeviceUID = nil
+            lastObservedRing = nil
+            hasObservedAnyRing = false
+            if enabled {
+                resetTrackStateForFlush(audioDriven: false, notify: true)
+            } else {
+                resetGainsToFlat()
+                onUpdate?()
+            }
+        }
     }
 
     /// Opportunistic metadata fast-path: triggers `TRACK_RESET` ONLY when `trackKey` is non-empty,
@@ -402,7 +462,7 @@ final class MixFixerEngine {
                     do {
                         let loaded = try MLModel(contentsOf: modelURL, configuration: cfg)
                         self.coreMLModel = loaded
-                        telemetryRef.recordModelComputePlan(modelURL: modelURL, config: cfg)
+                        telemetryRef?.recordModelComputePlan(modelURL: modelURL, config: cfg)
                         cont.resume(returning: .success(()))
                     } catch {
                         cont.resume(returning: .failure(error))
@@ -424,6 +484,7 @@ final class MixFixerEngine {
 
     private func startLoop() {
         stopLoop()
+        guard startTimerEnabled else { return }
         let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -457,6 +518,10 @@ final class MixFixerEngine {
     }
 
     private func resetGainsToFlat() {
+        lastObservedRing = nil
+        hasObservedAnyRing = false
+        pendingReconfigStopTimestamp = nil
+        pendingReconfigDeviceUID = nil
         thetaRaw = Self.zeroGains16
         rawPredictedGainsDB = Self.zeroGains16
         currentGainsDB = Self.zeroGains16
@@ -518,6 +583,10 @@ final class MixFixerEngine {
         pushGainsToAudio(Self.zeroGains16)
         updateAudioMixFixerActive()
         if audioDriven {
+            // L2: clear remembered metadata key when an audio boundary resets Mix-Fixer
+            // (e.g. after switching to an unreadable browser tab) so returning gaplessly
+            // to the previous Spotify/Apple Music track triggers a clean reset.
+            lastTrackKey = ""
             onTrackBoundaryDetected?()
         }
         if notify {
@@ -529,9 +598,23 @@ final class MixFixerEngine {
     /// fights speech intelligibility EQ nor wastes cycles; resume cleanly on music.
     func syncPresetEligibility(notify: Bool = true) {
         guard enabled, let audio else { return }
+        // H4 (Fork 2A): clear any stale track state if user turned EQ off or output fell into bypass.
+        if !audio.userWantsEQ || audio.bypassReason != nil {
+            let hasStale = activeWindows > 0
+                || lockState != .flushing
+                || currentGainsDB.contains(where: { abs($0) > 0.001 })
+                || thetaRaw.contains(where: { abs($0) > 0.001 })
+                || abs(audio.trackLUFSOffsetDB) > 1e-5
+            if hasStale {
+                resetTrackStateForFlush(audioDriven: false, notify: notify)
+            } else {
+                audio.setMixFixerHeadroom(active: false, scale: 0.0)
+            }
+            return
+        }
         if !audio.isMusicPresetActive {
             let reason = audio.activePreset.name
-            let hasNonZero = currentGainsDB.contains(where: { abs($0) > 0.001 })
+            let hasNonZero = currentGainsDB.contains(where: { abs($0) > 0.001 }) || abs(audio.trackLUFSOffsetDB) > 1e-5
             let changed = !isPausedForNonMusic || pauseReasonPresetName != reason || hasNonZero
             if changed {
                 epoch &+= 1
@@ -541,6 +624,7 @@ final class MixFixerEngine {
                 rawPredictedGainsDB = Self.zeroGains16
                 currentGainsDB = Self.zeroGains16
                 isSilentHold = true
+                audio.trackLUFSOffsetDB = 0.0
                 pushGainsToAudio(Self.zeroGains16)
                 audio.setMixFixerHeadroom(active: false, scale: 0.0)
                 if notify { onUpdate?() }
@@ -549,7 +633,7 @@ final class MixFixerEngine {
             }
         } else if isPausedForSpeech {
             let reason = EQPreset.voice.name
-            let hasNonZero = currentGainsDB.contains(where: { abs($0) > 0.001 })
+            let hasNonZero = currentGainsDB.contains(where: { abs($0) > 0.001 }) || abs(audio.trackLUFSOffsetDB) > 1e-5
             let changed = !isPausedForNonMusic || pauseReasonPresetName != reason || hasNonZero
             isPausedForNonMusic = true
             pauseReasonPresetName = reason
@@ -559,6 +643,7 @@ final class MixFixerEngine {
                 rawPredictedGainsDB = Self.zeroGains16
                 currentGainsDB = Self.zeroGains16
                 isSilentHold = true
+                audio.trackLUFSOffsetDB = 0.0
                 pushGainsToAudio(Self.zeroGains16)
                 audio.setMixFixerHeadroom(active: false, scale: 0.0)
                 if notify { onUpdate?() }
@@ -706,10 +791,64 @@ final class MixFixerEngine {
         case failed(String)
     }
 
+    /// Reconciles frame counters and Fork 2A hardware-rebuild preservation when the stereo ring changes.
+    private func reconcileObservedRing(
+        _ ring: StereoAnalysisRingBuffer,
+        now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    ) {
+        guard lastObservedRing !== ring || pendingReconfigStopTimestamp != nil else { return }
+        let wasRebuiltOrSwapped = hasObservedAnyRing || pendingReconfigStopTimestamp != nil
+        lastObservedRing = ring
+        hasObservedAnyRing = true
+
+        if wasRebuiltOrSwapped {
+            let sameDevice = (pendingReconfigDeviceUID != nil && pendingReconfigDeviceUID == audio?.activeDeviceUID)
+            let briefRebuild: Bool = {
+                guard let t0 = pendingReconfigStopTimestamp else { return false }
+                return (now - t0) < Self.silenceGapMinSeconds
+            }()
+            let preserveAcrossBriefReconfig = (audio?.lastStopReason == .hardwareReconfiguration) && sameDevice && briefRebuild
+            pendingReconfigStopTimestamp = nil
+            pendingReconfigDeviceUID = nil
+            if !preserveAcrossBriefReconfig
+                && (activeWindows > 0 || lockState != .flushing || thetaRaw.contains(where: { abs($0) > 1e-4 })) {
+                resetTrackStateForFlush(audioDriven: false, notify: true)
+            }
+            let cur = ring.totalFramesWritten
+            resetFrameEpoch = cur
+            lastAnalyzedFrame = cur
+            lastNoveltyFrame = cur
+            lastSpeechCheckFrame = cur
+            lastSilenceFrame = cur
+        } else {
+            pendingReconfigStopTimestamp = nil
+            pendingReconfigDeviceUID = nil
+            let cur = ring.totalFramesWritten
+            if resetFrameEpoch > cur {
+                resetFrameEpoch = cur
+                lastAnalyzedFrame = cur
+                lastNoveltyFrame = cur
+                lastSpeechCheckFrame = cur
+                lastSilenceFrame = cur
+            }
+        }
+    }
+
     private func tick() {
         guard enabled, let audio else { return }
         syncPresetEligibility(notify: true)
-        guard isLoaded, !inFlight, audio.isRunning else { return }
+        // Fork 4 Option A (M7): full idle at strength == 0.0 (0 CoreML, 0 telemetry, 0 LUFS updates).
+        guard strength > 0.0001 else { return }
+        if !audio.isRunning {
+            if let t0 = pendingReconfigStopTimestamp,
+               (CFAbsoluteTimeGetCurrent() - t0) >= Self.silenceGapMinSeconds {
+                pendingReconfigStopTimestamp = nil
+                pendingReconfigDeviceUID = nil
+                resetTrackStateForFlush(audioDriven: false, notify: true)
+            }
+            return
+        }
+        guard isLoaded, !inFlight else { return }
         // Only run background ticks when active on music OR when speech-paused (to detect music resumption).
         guard audio.isMusicPresetActive else { return }
         guard !isPausedForNonMusic || isPausedForSpeech else { return }
@@ -718,16 +857,7 @@ final class MixFixerEngine {
         // Zero @MainActor ring copy: grab only the Sendable ring handle here.
         guard let handle = audio.stereoAnalysisRingHandle else { return }
 
-        // If the AudioEngine recreated its stereo ring (device/sample-rate change), re-anchor frame counters safely.
-        if lastObservedRing !== handle.ring {
-            lastObservedRing = handle.ring
-            let cur = handle.ring.totalFramesWritten
-            resetFrameEpoch = cur
-            lastAnalyzedFrame = cur
-            lastNoveltyFrame = cur
-            lastSpeechCheckFrame = cur
-            lastSilenceFrame = cur
-        }
+        reconcileObservedRing(handle.ring)
 
         inFlight = true
         let capturedEpoch = epoch
@@ -833,10 +963,12 @@ final class MixFixerEngine {
         let shortRMS = MixFixerFeatureExtractor.stereoRMS(left: sL, right: sR)
 
         // Check whether incoming sub-windows already completed a >= 1.5 s silence gap + resume
-        // BEFORE wasting a CoreML inference on mixed silence/Song-B audio (S3-03 / S2-06).
+        // BEFORE wasting a CoreML inference on mixed silence/Song-B audio (H2 / S3-03 / S2-06).
+        // Unconditional even when already `.flushing && activeWindows == 0` so `resetFrameEpoch`
+        // re-stamps to the music resume frame instead of firing CoreML on dead silence.
         var peekTracker = silenceTrackerSnapshot
         let peekRes = peekTracker.ingest(chunks: silenceChunks)
-        if peekRes.triggeredReset && (activeWindows > 0 || lockState != .flushing) {
+        if peekRes.triggeredReset {
             return .silenceGapReset(
                 shortRMS: shortRMS,
                 totalWritten: totalWritten,
@@ -1016,9 +1148,11 @@ final class MixFixerEngine {
         sampleRate sr: Double,
         extractor ext: MixFixerFeatureExtractor,
         enableSpeechGate: Bool = false,
+        now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
         predict: (MLMultiArray, MLMultiArray) throws -> [Float]?
     ) {
-        guard enabled, let audio, audio.isMusicPresetActive else { return }
+        guard enabled, let audio, audio.isMusicPresetActive, strength > 0.0001 else { return }
+        reconcileObservedRing(ring, now: now)
         stepLockedSettleIfNeeded()
         let outcome = Self.runBackgroundStep(
             ring: ring,
@@ -1037,7 +1171,12 @@ final class MixFixerEngine {
             enableSpeechGate: enableSpeechGate,
             predict: predict
         )
-        applyBackgroundOutcome(outcome, capturedEpoch: epoch, sampleRate: sr)
+        applyBackgroundOutcome(outcome, capturedEpoch: epoch, sampleRate: sr, isTestStep: true)
+    }
+
+    /// Test helper to simulate speech-gate transitions synchronously without running SoundAnalysis.
+    func applySpeechGateForTesting(isSpeech: Bool, isClearMusic: Bool, totalWritten: UInt64 = 0) {
+        _ = applySpeechGate((isSpeech, isClearMusic), totalWritten: totalWritten)
     }
 
     // MARK: - MainActor State Transitions
@@ -1063,6 +1202,16 @@ final class MixFixerEngine {
                 // Preserve any post-resume quiet tail within the same tick and stamp the exact
                 // resume frame so FLUSHING waits 3.25 s of pure Track B audio.
                 silenceTracker = postTracker
+                resetFrameEpoch = step.resumeFrame
+                lastAnalyzedFrame = step.resumeFrame
+                lastNoveltyFrame = step.resumeFrame
+                lastSpeechCheckFrame = step.resumeFrame
+                lastSilenceFrame = totalWritten
+                return true
+            } else {
+                // H2: already flushing with 0 active windows (e.g. startup or post-pause silence >= 1.5 s).
+                // Re-stamp flush epoch to music resume so FLUSHING waits a full 3.25 s of real music
+                // without firing a spurious `onTrackBoundaryDetected` callback.
                 resetFrameEpoch = step.resumeFrame
                 lastAnalyzedFrame = step.resumeFrame
                 lastNoveltyFrame = step.resumeFrame
@@ -1135,9 +1284,14 @@ final class MixFixerEngine {
         return isPausedForSpeech
     }
 
-    func applyBackgroundOutcome(_ outcome: WorkerOutcome, capturedEpoch: UInt64, sampleRate: Double) {
-        // RT-6: Discard ANY stale returning background result if epoch changed while in flight.
-        guard capturedEpoch == epoch, enabled, let audio, audio.isMusicPresetActive else { return }
+    func applyBackgroundOutcome(
+        _ outcome: WorkerOutcome,
+        capturedEpoch: UInt64,
+        sampleRate: Double,
+        isTestStep: Bool = false
+    ) {
+        // RT-6 & M7: Discard ANY stale returning background result if epoch changed or strength == 0.
+        guard capturedEpoch == epoch, enabled, strength > 0.0001, let audio, audio.isMusicPresetActive else { return }
 
         switch outcome {
         case .noop(let shortRMS, let totalWritten, let silenceChunks):
@@ -1300,19 +1454,21 @@ final class MixFixerEngine {
             // ANE-8: pass notify: false before onUpdate?() so syncVM() is never double-triggered.
             pushGainsToAudio(cappedGains)
 
-            let lockLabel = lockState.rawValue
-            let telemetryRef = telemetry
-            let curStrength = strength
-            let appliedSnapshot = cappedGains
-            workQueue.async {
-                telemetryRef.recordInference(
-                    featureMs: featMs,
-                    inferMs: inferMs,
-                    appliedGainsDB: appliedSnapshot,
-                    strength: curStrength,
-                    inputRMS: winRMS,
-                    lockState: lockLabel
-                )
+            if let telemetryRef = telemetry,
+               (!isTestStep || telemetryRef.logFileURL != ANETelemetryLogger.defaultLogFileURL) {
+                let lockLabel = lockState.rawValue
+                let curStrength = strength
+                let appliedSnapshot = cappedGains
+                workQueue.async {
+                    telemetryRef.recordInference(
+                        featureMs: featMs,
+                        inferMs: inferMs,
+                        appliedGainsDB: appliedSnapshot,
+                        strength: curStrength,
+                        inputRMS: winRMS,
+                        lockState: lockLabel
+                    )
+                }
             }
             onUpdate?()
 

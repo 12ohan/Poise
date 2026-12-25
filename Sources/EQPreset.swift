@@ -131,10 +131,12 @@ struct EQPreset: Codable, Equatable, Identifiable {
             baseAxis = headroomAxis
         }
 
+        let nyqLimit = min(sr * 0.495, 96000.0)
         let axis: [Double]
         if sr < 40500 {
-            let nyqLimit = sr * 0.495
             axis = baseAxis.filter { $0 < nyqLimit }
+        } else if sr > 40500 && nyqLimit > FrequencyResponse.maxHz + 1.0 {
+            axis = baseAxis + FrequencyResponse.ultrasonicAnchors(upTo: nyqLimit)
         } else {
             axis = baseAxis
         }

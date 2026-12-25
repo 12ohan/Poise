@@ -427,6 +427,14 @@ final class AudioEngine {
         return (m, s)
     }
 
+    enum StopReason: String, Sendable {
+        case userDisabled
+        case deviceChanged
+        case systemSleep
+        case hardwareReconfiguration
+        case termination
+    }
+
     private(set) var isRunning = false
     private(set) var outputDeviceName: String = "—"
     private(set) var lastError: String?
@@ -439,13 +447,24 @@ final class AudioEngine {
     /// Nil means "running as expected" or "user has it off."
     private(set) var bypassReason: String? = nil
 
+    /// Active output device UID & lifecycle stop metadata for `MixFixerEngine` (`H4` Fork 2A).
+    private(set) var activeDeviceUID: String? = nil
+    private(set) var lastStopReason: StopReason? = nil
+    private(set) var lastStopTimestamp: CFAbsoluteTime? = nil
+    private(set) var lastStopDeviceUID: String? = nil
+    private(set) var stopEpoch: UInt64 = 0
+    var onAudioStop: ((StopReason) -> Void)?
+
     private let resources = AudioResourceHolder()
 
-    /// Generation-tokenized async startup & hardware-reconfiguration coalescing.
+    /// Generation-tokenized async startup, bypass-deferral & hardware-reconfiguration coalescing.
     private var startGeneration: UInt64 = 0
     private var startTask: Task<Void, Never>?
     private var reconfigGeneration: UInt64 = 0
     private var reconfigTask: Task<Void, Never>?
+    private var bypassDeferTask: Task<Void, Never>?
+    private var bypassTransitionGen: UInt64 = 0
+    private var pendingBypassTargetRTGen: UInt64 = 0
     private var resumeAfterWake = false
     private var isRestarting = false
 
@@ -514,8 +533,9 @@ final class AudioEngine {
     }
 
     /// Set by `MixFixerEngine` while Mix-Fixer is active and unpaused on music with strength > 0.
-    /// Holds a static strength-scaled (`+3.5 * mixFixerHeadroomScale dB`) headroom budget so live
-    /// Mix-Fixer updates cause 0.000 dB `globalGain` pumping without charging a tax at 0% strength.
+    /// Holds a static strength-scaled piecewise F-14 (`+3.5 * scale dB <= 2150 Hz`,
+    /// `+5.5 * scale dB > 2150 Hz`) headroom budget so live Mix-Fixer updates cause 0.000 dB
+    /// `globalGain` pumping without charging a tax at 0% strength.
     var mixFixerActive: Bool = false {
         didSet {
             guard mixFixerActive != oldValue else { return }
@@ -592,6 +612,7 @@ final class AudioEngine {
     private var lastPublishedRTMid: [Float] = [Float](repeating: 0, count: 8)
     private var lastPublishedRTSide: [Float] = [Float](repeating: 0, count: 8)
     private var lastPublishedRTSampleRate: Double = 0
+    private var lastPublishedRTGen: UInt64 = 0
 
     /// Effective 16-band RT Mid/Side gains after applying the S3-01 bypass/eligibility gate.
     var effectiveRTMixFixerGains: (mid: [Float], side: [Float]) {
@@ -642,7 +663,9 @@ final class AudioEngine {
     var bypassed: Bool = false {
         didSet {
             guard bypassed != oldValue else { return }
+            invalidateResolvedCache()
             applyPreset()
+            onStateChange?()
         }
     }
 
@@ -668,19 +691,19 @@ final class AudioEngine {
     /// Single user-facing toggle. Stores intention and reconciles against the current output.
     func setEnabled(_ on: Bool) {
         userWantsEQ = on
-        reconcile()
+        reconcile(stopReason: on ? .deviceChanged : .userDisabled)
     }
 
     /// Public unconditional teardown for app termination (`AppDelegate.applicationWillTerminate`
     /// and `StatusBarController` quit). Guarantees no orphaned tap can outlive shutdown.
     func stop() {
         resumeAfterWake = false
-        stopCore()
+        stopCore(reason: .termination)
     }
 
     /// Re-evaluates whether the engine should be running given (a) the user's intent
     /// and (b) the current output device.
-    private func reconcile() {
+    private func reconcile(stopReason: StopReason = .userDisabled) {
         if userWantsEQ && shouldProcessForCurrentDevice() {
             bypassReason = nil
             if !isRunning && startTask == nil {
@@ -688,32 +711,38 @@ final class AudioEngine {
             }
         } else {
             // Unconditional teardown — NEVER guard with `if isRunning` (muted-tap invariant).
-            stopCore()
+            let effectiveReason: StopReason = userWantsEQ ? .deviceChanged : stopReason
+            stopCore(reason: effectiveReason)
         }
         onStateChange?()
     }
 
     private func shouldProcessForCurrentDevice() -> Bool {
         guard let id = try? getDefaultOutputDeviceID() else { return false }
+        let uid = try? getDeviceUID(id)
 
         // Built-in 3.5 mm jack → always on, with the headphone baseline profile.
         if outputIsBuiltinHeadphoneJack(id) {
+            activeDeviceUID = uid
             activeProfile = .xm5
             return true
         }
 
         // Built-in speakers stay off: Apple's own DSP already tunes them.
         if outputIsBuiltinSpeaker(id) {
+            activeDeviceUID = uid
             bypassReason = "\(outputDeviceName) — EQ off (Apple's own speaker DSP is left alone)"
             return false
         }
 
         // Any other output is opt-in per device UID with the desktop-speaker profile.
-        if let uid = try? getDeviceUID(id), DeviceEQPolicy.isAllowed(uid: uid) {
+        if let uid, DeviceEQPolicy.isAllowed(uid: uid) {
+            activeDeviceUID = uid
             activeProfile = .desktopSpeakers
             return true
         }
 
+        activeDeviceUID = uid
         bypassReason = "\(outputDeviceName) — EQ off (enable it for this output in settings)"
         return false
     }
@@ -791,9 +820,10 @@ final class AudioEngine {
         let genreBands = Array(activePreset.bands.prefix(Self.genreSlotCount))
 
         // 3. Mix-Fixer 16-band Mid/Side delta (executed in RT `MidSideEQRT`; AVAudioUnitEQ slots 14..21 stay at 0 dB).
+        //    Gate UI curves on `!bypassed` (`M6`); live `applyResolvedEQ` still executes its 30 ms fadeout (`H1`).
         let activeMidBands: [EQBand]
         let activeSideBands: [EQBand]
-        if isMusicPresetActive && mixFixerActive {
+        if !bypassed && isMusicPresetActive && mixFixerActive {
             activeMidBands = Self.makeMixFixerBands(gains: mixFixerMidGains)
             activeSideBands = Self.makeMixFixerBands(gains: mixFixerSideGains)
         } else {
@@ -804,7 +834,7 @@ final class AudioEngine {
         // S3-04: Exact piecewise F-14 static headroom reserve (`+3.5 * scale dB <= 2150 Hz`,
         // `+5.5 * scale dB > 2150 Hz`). Compute `requiredScaleFromLive` strictly from positive
         // complex L/R boost ratio so pure cuts (down to `-8.0 dB`) charge 0.0 dB headroom.
-        let requiredScaleFromLive: Float = (isMusicPresetActive && mixFixerActive)
+        let requiredScaleFromLive: Float = (!bypassed && isMusicPresetActive && mixFixerActive)
             ? FrequencyResponse.requiredF14HeadroomScale(
                 midBands: activeMidBands,
                 sideBands: activeSideBands,
@@ -812,7 +842,7 @@ final class AudioEngine {
             )
             : 0.0
         let headroomScale: Float
-        if isMusicPresetActive && mixFixerActive {
+        if !bypassed && isMusicPresetActive && mixFixerActive {
             headroomScale = max(mixFixerHeadroomScale, requiredScaleFromLive)
         } else {
             headroomScale = 0.0
@@ -874,7 +904,7 @@ final class AudioEngine {
         combined.usesDeviceBaseline = false
         combined.globalGainOverrideDB = globalGain
 
-        let hasSideDivergence = isMusicPresetActive && mixFixerActive && zip(mixFixerMidGains, mixFixerSideGains).contains { abs($0 - $1) > 0.05 }
+        let hasSideDivergence = !bypassed && isMusicPresetActive && mixFixerActive && zip(mixFixerMidGains, mixFixerSideGains).contains { abs($0 - $1) > 0.05 }
         let sidePreset: EQPreset?
         if hasSideDivergence {
             var sideCombined = activePreset
@@ -920,8 +950,8 @@ final class AudioEngine {
               let uid = try? getDeviceUID(id) else { return }
         DeviceEQPolicy.setAllowed(allowed, uid: uid)
         // Unconditional teardown — NEVER guard with `if isRunning` (muted-tap invariant).
-        stopCore()
-        reconcile()
+        stopCore(reason: .deviceChanged)
+        reconcile(stopReason: .deviceChanged)
     }
 
     // MARK: Async startup (zero MainActor blocking)
@@ -964,6 +994,7 @@ final class AudioEngine {
 
             let outputDeviceID = try getDefaultOutputDeviceID()
             let outputUID = try getDeviceUID(outputDeviceID)
+            activeDeviceUID = outputUID
             outputDeviceName = try getDeviceName(outputDeviceID)
 
             // 1. Resolve our own process AudioObjectID — NEVER fall back to `excludes = []`
@@ -1063,6 +1094,7 @@ final class AudioEngine {
             lastPublishedRTMid = [Float](repeating: 0, count: Self.mixFixerSlotCount)
             lastPublishedRTSide = [Float](repeating: 0, count: Self.mixFixerSlotCount)
             lastPublishedRTSampleRate = usedRate
+            lastPublishedRTGen = 0
 
             let scratchCap = Self.maxRTFrames * channels
             let scratchPtr = UnsafeMutablePointer<Float>.allocate(capacity: scratchCap)
@@ -1152,7 +1184,7 @@ final class AudioEngine {
             )
             resources.limiter = lim
             resources.postCeilingNode = ceilingMixer
-            applyResolvedEQ(to: eqNode, limiter: lim, ceilingNode: ceilingMixer)
+            applyResolvedEQ(to: eqNode, limiter: lim, ceilingNode: ceilingMixer, isInitialSetup: true)
 
             avEngine.connect(source, to: eqNode, format: avFormat)
             avEngine.connect(eqNode, to: lim, format: avFormat)
@@ -1322,15 +1354,25 @@ final class AudioEngine {
         }
     }
 
+    private func cancelBypassDefer() {
+        bypassDeferTask?.cancel()
+        bypassDeferTask = nil
+        bypassTransitionGen &+= 1
+        pendingBypassTargetRTGen = 0
+    }
+
     private func teardownAudioResources() {
+        cancelBypassDefer()
         stopWatchdog()
         resources.teardownAudio()
         lastPublishedRTMid = [Float](repeating: 0, count: Self.mixFixerSlotCount)
         lastPublishedRTSide = [Float](repeating: 0, count: Self.mixFixerSlotCount)
         lastPublishedRTSampleRate = 0
+        lastPublishedRTGen = 0
     }
 
-    private func stopCore() {
+    private func stopCore(reason: StopReason) {
+        cancelBypassDefer()
         startGeneration &+= 1
         startTask?.cancel()
         startTask = nil
@@ -1340,9 +1382,27 @@ final class AudioEngine {
 
         let wasRunning = isRunning
         isRunning = false
+        lastStopReason = reason
+        lastStopTimestamp = CFAbsoluteTimeGetCurrent()
+        lastStopDeviceUID = activeDeviceUID
+        stopEpoch &+= 1
+
+        var clearedStaleState = false
+        if reason != .hardwareReconfiguration {
+            let zeros = [Float](repeating: 0, count: Self.mixFixerSlotCount)
+            if mixFixerMidGains != zeros || mixFixerSideGains != zeros || abs(_trackLUFSOffsetDB) > 1e-5 {
+                mixFixerMidGains = zeros
+                mixFixerSideGains = zeros
+                _trackLUFSOffsetDB = 0.0
+                invalidateResolvedCache()
+                clearedStaleState = true
+            }
+        }
+
         // Always tear down unconditionally — never early-return on `!isRunning`.
         teardownAudioResources()
-        if wasRunning { onStateChange?() }
+        onAudioStop?(reason)
+        if wasRunning || clearedStaleState { onStateChange?() }
     }
 
     // MARK: Permanent 24-Slot EQ Application (zero slot permutation, zero band.bypass clicks)
@@ -1427,11 +1487,61 @@ final class AudioEngine {
     private func applyResolvedEQ(
         to node: AVAudioUnitEQ,
         limiter: AVAudioUnitEffect?,
-        ceilingNode: AVAudioMixerNode?
+        ceilingNode: AVAudioMixerNode?,
+        isInitialSetup: Bool = false
     ) {
         let state = resolvedState()
         let sr = analysisSampleRate > 0 ? analysisSampleRate : 48000
         let count = node.bands.count
+        let bypassChain = bypassed || state.isEffectivelyFlat
+
+        // Fork 1 Option A (H1): keep AUPeakLimiter in-graph (`bypass = false`, `preGain = 0 dB`)
+        // across all live toggles so engaging/disengaging `.flat` or `bypassed` incurs 0 clips
+        // AND 0 phase-step pop from AUPeakLimiter's 7.0 ms (336-frame) lookahead delay.
+        if let limiter, limiter.bypass {
+            limiter.bypass = false
+        }
+
+        if bypassChain {
+            // Publish gated zero gains lock-free to MidSideEQRT and capture target generation.
+            let targetRTGen = publishMixFixerToRT(sampleRate: sr)
+
+            // Ramp all 24 eqNode bands AND globalGain to 0.0 dB while preserving frequencies and
+            // filter types (AUNBandEQ smooths gain & globalGain linearly over 30.0 ms).
+            for i in 0..<count {
+                let nb = node.bands[i]
+                if abs(nb.gain) > 1e-5 { nb.gain = 0 }
+                if nb.bypass { nb.bypass = false }
+            }
+            if abs(node.globalGain) > 1e-5 {
+                node.globalGain = 0
+            }
+
+            let rtAlreadySettled = resources.midSideEQ?.hasSettledIdentity(atLeast: targetRTGen) ?? true
+            if isInitialSetup || (node.bypass && bypassDeferTask == nil && rtAlreadySettled) {
+                cancelBypassDefer()
+                if !node.bypass { node.bypass = true }
+                if let ceilingNode, abs(ceilingNode.outputVolume - 1.0) > 1e-5 {
+                    ceilingNode.outputVolume = 1.0
+                }
+                return
+            }
+
+            // Live `false -> true` bypass transition: hold `eqNode.bypass = false`,
+            // `limiter.bypass = false`, and `ceilingNode.outputVolume = postLimiterCeilingLinear`
+            // until both MidSideEQRT (`settledState` atomic) and AUNBandEQ finish their 30 ms ramp.
+            if node.bypass { node.bypass = false }
+            if let ceilingNode, abs(ceilingNode.outputVolume - Self.postLimiterCeilingLinear) > 1e-5 {
+                ceilingNode.outputVolume = Self.postLimiterCeilingLinear
+            }
+            if bypassDeferTask == nil || pendingBypassTargetRTGen != targetRTGen {
+                scheduleBypassDefer(targetRTGen: targetRTGen)
+            }
+            return
+        }
+
+        // Active EQ path (`bypassChain == false`): cancel any in-flight bypass deferral.
+        cancelBypassDefer()
 
         // Permanent fixed-slot writes: NEVER toggle `nodeBand.bypass = true` during playback
         // (Apple AUNBandEQ internally smooths fixed-slot gain & globalGain linearly over 30.0 ms
@@ -1482,7 +1592,7 @@ final class AudioEngine {
         }
 
         // Publish gated 16-band Mid/Side coefficients lock-free into the triple-buffered RT stage.
-        publishMixFixerToRT(sampleRate: sr)
+        _ = publishMixFixerToRT(sampleRate: sr)
 
         // 4. LoudnessCompensation fixed 2 shelves (slots 22..23) — ONLY gain mutates; bypass stays false!
         if Self.loudnessLowSlot < count {
@@ -1500,17 +1610,55 @@ final class AudioEngine {
             node.globalGain = state.globalGainDB
         }
 
-        let bypassChain = bypassed || state.isEffectivelyFlat
-        if node.bypass != bypassChain { node.bypass = bypassChain }
-        if let limiter, limiter.bypass != bypassChain { limiter.bypass = bypassChain }
-        let ceilingLinear: Float = bypassChain ? 1.0 : Self.postLimiterCeilingLinear
-        if let ceilingNode, abs(ceilingNode.outputVolume - ceilingLinear) > 1e-5 {
-            ceilingNode.outputVolume = ceilingLinear
+        if node.bypass { node.bypass = false }
+        if let ceilingNode, abs(ceilingNode.outputVolume - Self.postLimiterCeilingLinear) > 1e-5 {
+            ceilingNode.outputVolume = Self.postLimiterCeilingLinear
         }
     }
 
-    private func publishMixFixerToRT(sampleRate sr: Double) {
-        guard let midSideEQ = resources.midSideEQ else { return }
+    private func scheduleBypassDefer(targetRTGen: UInt64) {
+        bypassDeferTask?.cancel()
+        bypassTransitionGen &+= 1
+        let gen = bypassTransitionGen
+        pendingBypassTargetRTGen = targetRTGen
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let minRampSeconds: Double = 0.036
+        let maxFallbackSeconds: Double = 0.065
+
+        bypassDeferTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+                guard !Task.isCancelled, let self, gen == self.bypassTransitionGen else { return }
+                let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+                let rtSettled = self.resources.midSideEQ?.hasSettledIdentity(atLeast: targetRTGen) ?? true
+                if (elapsed >= minRampSeconds && rtSettled) || elapsed >= maxFallbackSeconds {
+                    self.completeBypassDeferIfCurrent(generation: gen)
+                    return
+                }
+            }
+        }
+    }
+
+    private func completeBypassDeferIfCurrent(generation gen: UInt64) {
+        guard gen == bypassTransitionGen else { return }
+        bypassDeferTask = nil
+        pendingBypassTargetRTGen = 0
+        let stillBypassed = bypassed || resolvedState().isEffectivelyFlat
+        guard stillBypassed else { return }
+        if let eq = resources.eq, !eq.bypass {
+            eq.bypass = true
+        }
+        if let limiter = resources.limiter, limiter.bypass {
+            limiter.bypass = false
+        }
+        if let ceiling = resources.postCeilingNode, abs(ceiling.outputVolume - 1.0) > 1e-5 {
+            ceiling.outputVolume = 1.0
+        }
+    }
+
+    @discardableResult
+    private func publishMixFixerToRT(sampleRate sr: Double) -> UInt64 {
+        guard let midSideEQ = resources.midSideEQ else { return lastPublishedRTGen }
         let gated = effectiveRTMixFixerGains
         let srChanged = abs(sr - lastPublishedRTSampleRate) > 0.5
         var gainsChanged = false
@@ -1521,22 +1669,81 @@ final class AudioEngine {
                 break
             }
         }
-        guard srChanged || gainsChanged else { return }
-        midSideEQ.publish(midGains: gated.mid, sideGains: gated.side, sampleRate: sr)
+        guard srChanged || gainsChanged else { return lastPublishedRTGen }
+        let gen = midSideEQ.publish(midGains: gated.mid, sideGains: gated.side, sampleRate: sr)
         lastPublishedRTMid = gated.mid
         lastPublishedRTSide = gated.side
         lastPublishedRTSampleRate = sr
+        lastPublishedRTGen = gen
+        return gen
     }
 
     private func applyPreset() {
         let sr = analysisSampleRate > 0 ? analysisSampleRate : 48000
-        publishMixFixerToRT(sampleRate: sr)
-        guard let eq = resources.eq else { return }
-        applyResolvedEQ(
-            to: eq,
-            limiter: resources.limiter,
-            ceilingNode: resources.postCeilingNode
-        )
+        if let eq = resources.eq {
+            applyResolvedEQ(
+                to: eq,
+                limiter: resources.limiter,
+                ceilingNode: resources.postCeilingNode,
+                isInitialSetup: false
+            )
+        } else {
+            _ = publishMixFixerToRT(sampleRate: sr)
+        }
+    }
+
+    // MARK: Internal Test Seams (no CoreAudio process tap required)
+
+    /// Installs offline DSP nodes into `AudioEngine` so automated tests exercise the exact
+    /// production `publishMixFixerToRT` and `applyResolvedEQ` bypass-deferral paths without hardware.
+    func installTestPipelineForTesting(
+        midSideEQ: MidSideEQRT,
+        eqNode: AVAudioUnitEQ? = nil,
+        limiter: AVAudioUnitEffect? = nil,
+        ceilingNode: AVAudioMixerNode? = nil,
+        sampleRate: Double = 48000.0,
+        userWantsEQ: Bool = true,
+        isRunning: Bool = true,
+        deviceUID: String = "test-device-uid"
+    ) {
+        teardownAudioResources()
+        self.analysisSampleRate = sampleRate
+        self.userWantsEQ = userWantsEQ
+        self.isRunning = isRunning
+        self.activeDeviceUID = deviceUID
+        self.resources.midSideEQ = midSideEQ
+        self.resources.eq = eqNode
+        self.resources.limiter = limiter
+        self.resources.postCeilingNode = ceilingNode
+        self.lastPublishedRTSampleRate = sampleRate
+        self.lastPublishedRTGen = 0
+        if let eqNode {
+            initializeFixedEQSlots(eqNode, sampleRate: sampleRate)
+            applyResolvedEQ(to: eqNode, limiter: limiter, ceilingNode: ceilingNode, isInitialSetup: true)
+        } else {
+            _ = publishMixFixerToRT(sampleRate: sampleRate)
+        }
+    }
+
+    var isBypassDeferPendingForTesting: Bool {
+        bypassDeferTask != nil
+    }
+
+    func simulateStopForTesting(reason: StopReason, deviceUID: String? = nil) {
+        if let deviceUID { activeDeviceUID = deviceUID }
+        if reason == .userDisabled {
+            userWantsEQ = false
+        }
+        stopCore(reason: reason)
+    }
+
+    func simulateResumeForTesting(deviceUID: String, sampleRate: Double = 48000.0) {
+        activeDeviceUID = deviceUID
+        analysisSampleRate = sampleRate
+        userWantsEQ = true
+        bypassReason = nil
+        isRunning = true
+        onStateChange?()
     }
 
     // MARK: CoreAudio & Sleep/Wake Lifecycle Listeners (RT-1, RT-9, E2E-8)
@@ -1573,7 +1780,7 @@ final class AudioEngine {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.resumeAfterWake = self.userWantsEQ
-                self.stopCore()
+                self.stopCore(reason: .systemSleep)
             }
         }
 
@@ -1701,7 +1908,7 @@ final class AudioEngine {
         guard !isRestarting else { return }
         // Immediately tear down tap & engine so the system can NEVER stay muted during
         // sample-rate or hardware stream reconfiguration (RT-1).
-        stopCore()
+        stopCore(reason: .hardwareReconfiguration)
         guard userWantsEQ else { return }
         scheduleCoalescedRebuild(delayNanoseconds: 120_000_000)
     }
@@ -1717,7 +1924,7 @@ final class AudioEngine {
             self.refreshDeviceName()
             self.updateHardwareDeviceListeners()
             self.updateVolumeListener()
-            self.reconcile()
+            self.reconcile(stopReason: .deviceChanged)
         }
     }
 
@@ -1730,7 +1937,7 @@ final class AudioEngine {
         updateHardwareDeviceListeners()
         updateVolumeListener()
 
-        stopCore()
+        stopCore(reason: .deviceChanged)
         if userWantsEQ && shouldProcessForCurrentDevice() {
             bypassReason = nil    // E2E-8: always clear stale bypassReason when processing resumes!
             beginStart()

@@ -45,19 +45,32 @@ enum FrequencyResponse {
         return (freqHz <= f14SplitHz ? f14LowMidMaxBoostDB : f14HighMaxBoostDB) * s
     }
 
-    /// Dense log-spaced frequency grid covering 20 Hz–20 kHz with exact `2150 Hz` split anchors
-    /// and all 8 Poise Mix-Fixer band centers (matches `_HEADROOM_FREQS_NP` in `diamond_d1_torch.py`).
+    /// Dense log-spaced frequency grid covering 20 Hz–20 kHz with exact `2150.0 Hz` split anchors,
+    /// dense `[2000, 2150] Hz` low-mid knee coverage, and all 8 Poise Mix-Fixer band centers.
     static let f14HeadroomFreqs: [Double] = {
         var pts: [Double] = []
-        pts.reserveCapacity(134)
+        pts.reserveCapacity(160)
         func appendGeom(_ a: Double, _ b: Double, count: Int) {
+            guard count > 0 else { return }
+            if count == 1 {
+                pts.append(a)
+                return
+            }
             let la = log10(a), lb = log10(b)
             for i in 0..<count {
-                pts.append(pow(10.0, la + (lb - la) * Double(i) / Double(max(1, count - 1))))
+                if i == 0 {
+                    pts.append(a)
+                } else if i == count - 1 {
+                    pts.append(b)
+                } else {
+                    pts.append(pow(10.0, la + (lb - la) * Double(i) / Double(count - 1)))
+                }
             }
         }
         appendGeom(20.0, f14SplitHz, count: 72)
+        appendGeom(2000.0, f14SplitHz, count: 16)
         appendGeom(f14SplitHz, 20000.0, count: 52)
+        pts.append(f14SplitHz)
         pts.append(f14SplitHz + 0.01)
         pts.append(contentsOf: [50.0, 125.0, 280.0, 650.0, 1500.0, 3200.0, 6500.0, 11000.0])
         pts.sort()
@@ -69,6 +82,38 @@ enum FrequencyResponse {
         }
         return unique
     }()
+
+    /// Log-spaced ultrasonic anchors strictly above `20 kHz` up to exact `nyqLimit`
+    /// (`min(sr * 0.495, 96000.0)`) for sample rates > 40.5 kHz (44.1 / 48 / 96 / 192 kHz).
+    static func ultrasonicAnchors(upTo nyqLimit: Double, count: Int = 32) -> [Double] {
+        guard nyqLimit > maxHz + 1.0, count >= 1 else { return [] }
+        if count == 1 { return [nyqLimit] }
+        let la = log10(maxHz), lb = log10(nyqLimit)
+        var out: [Double] = []
+        out.reserveCapacity(count)
+        for i in 1...count {
+            if i == count {
+                out.append(nyqLimit)
+            } else {
+                out.append(pow(10.0, la + (lb - la) * Double(i) / Double(count)))
+            }
+        }
+        return out
+    }
+
+    /// Sample-rate-aware F-14 evaluation grid: clips below Nyquist for `sr < 40.5 kHz` and
+    /// dynamically appends ultrasonic anchors up to `min(sr * 0.495, 96000.0)` for `sr > 40.5 kHz`.
+    static func f14HeadroomFreqs(forSampleRate sampleRate: Double) -> [Double] {
+        let sr = sampleRate > 0 ? sampleRate : 48000.0
+        let nyqLimit = min(sr * 0.495, 96000.0)
+        if sr < 40500.0 {
+            return f14HeadroomFreqs.filter { $0 < nyqLimit }
+        }
+        if sr > 40500.0 && nyqLimit > maxHz + 1.0 {
+            return f14HeadroomFreqs + ultrasonicAnchors(upTo: nyqLimit)
+        }
+        return f14HeadroomFreqs
+    }
 
     /// Pure constant-Q RBJ complex transfer response `H(e^{jω}) = re + j·im` across `freqs`.
     static func complexResponse(
@@ -152,7 +197,7 @@ enum FrequencyResponse {
         guard hasMid || hasSide else { return 0.0 }
 
         let sr = sampleRate > 0 ? sampleRate : 48000.0
-        let freqs = sr < 40500.0 ? f14HeadroomFreqs.filter { $0 < sr * 0.495 } : f14HeadroomFreqs
+        let freqs = f14HeadroomFreqs(forSampleRate: sr)
         guard !freqs.isEmpty else { return 0.0 }
 
         let lrDB = midSideResponseDB(midBands: midBands, sideBands: sideBands, sampleRate: sr, freqs: freqs).worstCaseLRDB
@@ -193,7 +238,7 @@ enum FrequencyResponse {
         }
 
         let sr = sampleRate > 0 ? sampleRate : 48000.0
-        let freqs = sr < 40500.0 ? f14HeadroomFreqs.filter { $0 < sr * 0.495 } : f14HeadroomFreqs
+        let freqs = f14HeadroomFreqs(forSampleRate: sr)
         guard !freqs.isEmpty else { return g.map(Float.init) }
 
         func peaks(for vec: [Double]) -> (lo: Double, hi: Double) {

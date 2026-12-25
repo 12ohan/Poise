@@ -61,8 +61,16 @@ final class ANETelemetryLogger: @unchecked Sendable {
     private var prevSample: CFDictionary?
     private var prevSampleTime: Double = 0
 
-    let logFileURL: URL
-    private let prevLogURL: URL
+    /// Default production JSONL telemetry file (`~/Library/Logs/Poise/ane_telemetry.jsonl`).
+    static var defaultLogFileURL: URL {
+        // Match `~/Library/Application Support/Poise` casing on case-sensitive APFS (ANE-7).
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Poise", isDirectory: true)
+            .appendingPathComponent("ane_telemetry.jsonl")
+    }
+
+    let logFileURL: URL?
+    private let prevLogURL: URL?
     private let maxLogBytes: UInt64 = 10 * 1024 * 1024 // 10 MB auto-rotation
     private let flushIntervalSeconds: Double = 60.0
 
@@ -73,14 +81,21 @@ final class ANETelemetryLogger: @unchecked Sendable {
     private var lastFlushTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var snap = Snapshot()
 
-    init() {
-        // Match `~/Library/Application Support/Poise` casing on case-sensitive APFS (ANE-7).
-        let logDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/Poise", isDirectory: true)
-        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
-        self.logFileURL = logDir.appendingPathComponent("ane_telemetry.jsonl")
-        self.prevLogURL = logDir.appendingPathComponent("ane_telemetry.prev.jsonl")
-        setupIOReport()
+    /// Pass `logFileURL: nil` for strictly in-memory telemetry (zero disk I/O in unit tests),
+    /// or a temporary file URL for isolated JSONL schema tests (`M4`).
+    init(logFileURL: URL? = ANETelemetryLogger.defaultLogFileURL) {
+        if let url = logFileURL {
+            let logDir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+            self.logFileURL = url
+            let ext = url.pathExtension.isEmpty ? "jsonl" : url.pathExtension
+            let stem = url.deletingPathExtension().lastPathComponent
+            self.prevLogURL = logDir.appendingPathComponent("\(stem).prev.\(ext)")
+            setupIOReport()
+        } else {
+            self.logFileURL = nil
+            self.prevLogURL = nil
+        }
     }
 
     deinit {
@@ -205,7 +220,7 @@ final class ANETelemetryLogger: @unchecked Sendable {
                         self.pendingLines.append(planLine)
                     }
                 } catch {
-                    // Leave defaults (0/1/0 for cpu_fp32_v1) without disrupting audio.
+                    // Leave defaults (0/0/0 with backend cpu_fp32_v2) without disrupting audio.
                 }
             }
         }
@@ -406,8 +421,8 @@ final class ANETelemetryLogger: @unchecked Sendable {
         let gpuShare = Self.safeDouble(snap.gpuOpShare)
 
         let gainsStr = appliedGainsDB.map { String(format: "%.2f", Double(Self.safeFloat($0))) }.joined(separator: ",")
-        let midSlice = appliedGainsDB.prefix(8)
-        let sideSlice = appliedGainsDB.count >= 16 ? Array(appliedGainsDB[8..<16]) : Array(midSlice)
+        let midSlice = (0..<8).map { $0 < appliedGainsDB.count ? appliedGainsDB[$0] : Float(0.0) }
+        let sideSlice = (0..<8).map { (8 + $0) < appliedGainsDB.count ? appliedGainsDB[8 + $0] : Float(0.0) }
         let midStr = midSlice.map { String(format: "%.2f", Double(Self.safeFloat($0))) }.joined(separator: ",")
         let sideStr = sideSlice.map { String(format: "%.2f", Double(Self.safeFloat($0))) }.joined(separator: ",")
         let ts = Self.safeDouble(Date().timeIntervalSince1970)
@@ -436,6 +451,12 @@ final class ANETelemetryLogger: @unchecked Sendable {
     /// Flush buffered JSONL lines to disk. Pass `synchronous: true` during app termination.
     func flush(synchronous: Bool = false) {
         lock.lock()
+        guard let url = logFileURL, let prevURL = prevLogURL else {
+            pendingLines.removeAll(keepingCapacity: true)
+            lastFlushTime = CFAbsoluteTimeGetCurrent()
+            lock.unlock()
+            return
+        }
         guard !pendingLines.isEmpty else {
             lock.unlock()
             if synchronous {
@@ -448,8 +469,6 @@ final class ANETelemetryLogger: @unchecked Sendable {
         lastFlushTime = CFAbsoluteTimeGetCurrent()
         lock.unlock()
 
-        let url = logFileURL
-        let prevURL = prevLogURL
         let maxBytes = maxLogBytes
 
         let work: @Sendable () -> Void = {

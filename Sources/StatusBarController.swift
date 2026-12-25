@@ -82,7 +82,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         audio.stop()
         if !didFlushForTermination {
             didFlushForTermination = true
-            mixFixer.telemetry.flush(synchronous: true)
+            mixFixer.telemetry?.flush(synchronous: true)
         }
     }
 
@@ -330,8 +330,8 @@ final class StatusBarController: NSObject, NSWindowDelegate {
     }
 
     private func openTelemetryLog() {
-        mixFixer.telemetry.flush(synchronous: true)
-        let url = mixFixer.telemetry.logFileURL
+        mixFixer.telemetry?.flush(synchronous: true)
+        let url = mixFixer.telemetry?.logFileURL ?? ANETelemetryLogger.defaultLogFileURL
         if FileManager.default.fileExists(atPath: url.path) {
             NSWorkspace.shared.activateFileViewerSelecting([url])
         } else {
@@ -430,6 +430,19 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         syncVMNow(forceCurve: forceCurve)
     }
 
+    /// Pure gate for `AutoPresetSelector.externalBoundaryDetectorActive` (`L3` + Fork 4 Option A):
+    /// only suppress `AutoPresetSelector`'s 60 s unreadable-source fallback while Mix-Fixer is
+    /// actively monitoring music (`audio.isMusicPresetActive && mixFixer.strength > 0.0001`).
+    nonisolated static func shouldEnableExternalBoundaryDetector(
+        mixFixerEnabled: Bool,
+        mixFixerLoaded: Bool,
+        mixFixerStrength: Float,
+        audioRunning: Bool,
+        isMusicPresetActive: Bool
+    ) -> Bool {
+        mixFixerEnabled && mixFixerLoaded && audioRunning && isMusicPresetActive && mixFixerStrength > 0.0001
+    }
+
     private func syncVMNow(forceCurve: Bool) {
         vm.userWantsEQ = audio.userWantsEQ
         vm.isRunning = audio.isRunning
@@ -467,7 +480,13 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         vm.xm5SealTrimDB = Double(audio.xm5SealTrimDB)
         vm.canAdjustXM5SealTrim = (audio.activeProfile == .xm5)
 
-        autoSelector.externalBoundaryDetectorActive = mixFixer.enabled && mixFixer.isLoaded && audio.isRunning
+        autoSelector.externalBoundaryDetectorActive = Self.shouldEnableExternalBoundaryDetector(
+            mixFixerEnabled: mixFixer.enabled,
+            mixFixerLoaded: mixFixer.isLoaded,
+            mixFixerStrength: mixFixer.strength,
+            audioRunning: audio.isRunning,
+            isMusicPresetActive: audio.isMusicPresetActive
+        )
         mixFixer.syncPresetEligibility(notify: false)
         if autoSelector.lastStatus == .playing {
             let trackKey = "\(autoSelector.lastArtist ?? "")|\(autoSelector.lastTitle ?? "")"
@@ -475,6 +494,8 @@ final class StatusBarController: NSObject, NSWindowDelegate {
                 lastMixFixerTrackKey = trackKey
                 mixFixer.notifyTrackChanged(trackKey: trackKey)
             }
+        } else if !lastMixFixerTrackKey.isEmpty {
+            lastMixFixerTrackKey = ""
         }
         vm.mixFixerOn = mixFixer.enabled
         vm.mixFixerLoaded = mixFixer.isLoaded
@@ -488,7 +509,7 @@ final class StatusBarController: NSObject, NSWindowDelegate {
         vm.mixFixerError = mixFixer.loadError
         vm.mixFixerLockState = mixFixer.lockState.rawValue
         vm.mixFixerLockProgress = mixFixer.lockProgressWindows
-        let tSnap = mixFixer.telemetry.currentSnapshot
+        let tSnap = mixFixer.telemetry?.currentSnapshot ?? ANETelemetryLogger.Snapshot()
         vm.telemetryANEMs = tSnap.p50ANEMs > 0 ? tSnap.p50ANEMs : tSnap.lastANEMs
         vm.telemetryGPUWatts = tSnap.gpuWatts
         vm.telemetryGPUThrottles = tSnap.totalGPUThrottles

@@ -603,7 +603,7 @@ struct PopoverView: View {
                         .frame(maxWidth: .infinity)
                     }
                 }
-                .opacity(vm.mixFixerPausedForNonMusic ? 0.35 : 1.0)
+                .opacity((!vm.isRunning || vm.mixFixerPausedForNonMusic || vm.mixFixerStrength <= 0.0001) ? 0.35 : 1.0)
             }
         }
         .padding(.horizontal, 11).padding(.vertical, 8)
@@ -646,6 +646,7 @@ struct PopoverView: View {
         if !vm.mixFixerOn { return "off · Locked M/S v2 (Track-Lock)" }
         if !vm.mixFixerLoaded { return "Loading CoreML model…" }
         if !vm.isRunning { return "Ready (enable EQ to run)" }
+        if vm.mixFixerStrength <= 0.0001 { return "Idle (strength 0%)" }
         if vm.mixFixerPausedForNonMusic {
             if vm.mixFixerPausePresetName == EQPreset.voice.name {
                 return "Paused on Speech (music only)"
